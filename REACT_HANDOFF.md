@@ -284,3 +284,11 @@ DS新增22次调用、0.099275316美元，累计136次、0.367858116美元，原
 完整任务改为Page title与Write your page content here...的role=textbox声明，未重复placeholder文字约束。
 属于跨输入版本诊断，保留原始成绩，未对生成应用追加人工修改。
 报告output/bookstack-full-policy-a3-external-subset.json。完整平台35条验收仍待重新送测。
+
+## Lite 0.1.0a4 绝对循环上限
+
+用户要求增加宽松的代码硬限制，并明确本次跳过本地验收。
+默认绝对上限max(120,4R+2S)，完整BookStack为166轮。
+runner每轮先检查硬上限，续期也截断到硬上限，报告保存absolute_max_steps。
+显式REACT_MAX_STEPS替换默认上限，模型无法通过返回动作修改控制器上限。
+本次未运行模型或本地验收，0.1.0a3的35/35保留原版本归属。

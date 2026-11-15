@@ -138,6 +138,7 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
     requirements_count = len(contracts["implementation_ids"])
     scenarios_count = sum(len(c.get("scenarios", [])) for c in contracts["contracts"] if isinstance(c.get("scenarios"), list))
     initial_steps = max(1, 2 * requirements_count + scenarios_count)
+    hard_step_limit = max_steps if max_steps is not None else max(120, 2 * initial_steps)
     step_limit = max_steps if max_steps is not None else initial_steps
     progress_revision = 0
     progress_passed = 0
@@ -223,13 +224,16 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
             messages.append({"role": "user", "content": json.dumps({"dependency_install": setup})})
         model = model or ConversationModel()
         report["model"] = {key: getattr(model, key, None) for key in ("name", "reasoning")}
+        report["absolute_max_steps"] = hard_step_limit
         for step in itertools.count(1):
+            if step > hard_step_limit:
+                break
             if step > step_limit:
                 passed = sum(item["status"] == "PASSED" for item in report["requirements"].values())
                 if max_steps is not None or (workspace.revision <= progress_revision and passed <= progress_passed):
                     break
                 progress_revision, progress_passed = workspace.revision, passed
-                step_limit += initial_steps
+                step_limit = min(step_limit + initial_steps, hard_step_limit)
                 record({"extended_steps": step_limit, "revision": progress_revision, "passed_requirements": passed})
             remaining = deadline - monotonic()
             if remaining <= 0:

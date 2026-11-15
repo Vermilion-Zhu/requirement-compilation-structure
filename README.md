@@ -1,6 +1,6 @@
 # Requirement Compiler Lite
 
-本分支面向 ArcBench 网站生成任务，将 `requirements.yaml`、Given/When/Then 验收场景和参考图转换为 React + Express + SQLite 应用。当前 Agent 开发候选版本展示为 **Lite 0.1.0a3**，开发分支为 `experiment/react-lite`。
+本分支面向 ArcBench 网站生成任务，将 `requirements.yaml`、Given/When/Then 验收场景和参考图转换为 React + Express + SQLite 应用。当前 Agent 开发候选版本展示为 **Lite 0.1.0a4**，开发分支为 `experiment/react-lite`。
 
 轻量引擎使用保留原文的需求契约、独立生成的浏览器测试和单会话 ReAct 实现循环。当前送测路径采用结构化测试计划，控制器将计划编译为 Playwright 并冻结后交给实现 Agent 验收。普通 Playwright 源码生成处于可行性实验阶段。
 
@@ -56,7 +56,7 @@ UI 索引抽取带角色标注的名称，并识别部分明确的容器关系�
 
 ### 用运行记录管理失败和成本
 
-默认依据实现需求数 R 和场景数 S，以 `2R+S` 估算初始实现循环数。到达检查点时，有文件实际变更或验收进展就续期，无进展则停止。该公式仍需跨任务校准。`REACT_TIME_BUDGET` 和 `REACT_MAX_STEPS` 可显式设置整轮期限与循环上限，默认留空。显式期限覆盖测试生成、收集和实现。失败、超时、步数耗尽、跳过和未执行用例均保留原状态。
+默认依据实现需求数 R 和场景数 S，以 `2R+S` 估算初始实现循环数。到达检查点时，代码比较文件实际变更次数与验收通过数，有进展就续期，无进展则停止。0.1.0a4 增加代码强制执行的绝对上限 `max(120, 4R+2S)`，完整 BookStack 为166轮，续期始终受该上限约束。该公式仍需跨任务校准。`REACT_TIME_BUDGET` 可显式设置整轮期限，`REACT_MAX_STEPS` 可替换默认绝对轮数上限。显式期限覆盖测试生成、收集和实现。失败、超时、步数耗尽、跳过和未执行用例均保留原状态。0.1.0a4 按用户要求直接修改和打包，未执行本地验收；上述35/35成绩属于0.1.0a3。
 
 单次文本请求超时为 300 秒，图像请求为 120 秒，连接错误和临时服务错误最多重试两次，等待 1 秒、2 秒并尊重 Retry-After。重试受显式整轮期限约束。命令上限 300 秒，依赖安装 600 秒，应用启动等待 60 秒。生成测试按 `30+2×动作数` 秒设置用例期限，单个浏览器动作上限 10 秒。同一轮相同图片复用分析结果。
 
@@ -386,7 +386,7 @@ uv run python scripts/evaluate_react.py input -o outputs/fresh-trial --external-
 
 ### 发布版本、提交和试验轮次
 
-- `pyproject.toml` 的 `project.version` 为 Agent 发布版本的唯一配置来源，采用 PEP 440。当前开发候选为 `0.1.0a3`，历史版本包括 `0.1.0a1` 和 `0.1.0a2`。
+- `pyproject.toml` 的 `project.version` 为 Agent 发布版本的唯一配置来源，采用 PEP 440。当前开发候选为 `0.1.0a4`，历史版本包括 `0.1.0a1`、`0.1.0a2` 和 `0.1.0a3`。
 - 每个对外送测版本分配递增版本号。后续提示词、生成逻辑或测试语义调整递增 alpha 序号，较大的架构实验可进入 `0.2.0a1`。
 - 轻量框架统一使用 `Lite` 标识，版本展示如 `Lite 0.1.0a3`，后续标签采用 `lite-v0.1.0a3`。数值版本继续由 `pyproject.toml` 管理。历史标签 `react-v0.1.0a1`、`react-v0.1.0a2` 对应各自的已发布快照。
 - `keep-v6-auto`、`bookstack-v3-auto`、`focused-v6` 是试验目录名称，一次源码版本可以对应多个试验。历史轮次通过原有提交和指纹追踪。
