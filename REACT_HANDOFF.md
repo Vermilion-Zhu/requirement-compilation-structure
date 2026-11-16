@@ -309,3 +309,30 @@ runner每轮先检查硬上限，续期也截断到硬上限，报告保存absol
 相关记录在output/testing-research-20261116/close-reading/的template-*.log和model-bindings-check/report.json。
 完整生成、平台验收及其余页面相关失败尚待验证。
 2026-11-16按用户要求保存a5提交并准备送测包Lite Template Binding 20261116 dzs.zip，使用react默认入口。
+
+## Lite 05b 日志修订与后续规划（2026-11-16）
+
+用户将0.1.0a5称为05a，将其日志修订称为05b。05b采用PEP 440版本0.1.0a5.post1，
+pyproject.toml与uv.lock同步。相对05a的运行代码差异只有model_io.py，模型输入摘要和预览
+只列最近两条消息并显示历史总数，完整请求继续写入审计日志。对应日志回归20项通过，
+测试中的交互终端场景需TERM=xterm；原TERM=dumb环境的动画测试失败已单独核对。
+05a的功能是描述性名称模板绑定与校验，相关探针用于离线验证。
+
+后续待实施规划分三步，先保护冻结测试并提供控制器管理的定向验收，再增加带原文依据的
+需求到断言映射，最后用合法变体、需求违例变体及固定任务衡量净收益。
+相关代码尚未实施。本地反例确认run子进程能写入文件工具限制之外的一次性测试文件，
+且同身份只读属性不足以形成隔离。Linux方案需覆盖安装、构建、命令、应用及其子进程，
+并保护冻结目录及父目录。WSL在挂载ext4.vhdx时E_ACCESSDENIED，Linux隔离尚待实测。
+自然语言目标抽取完整性仍需验证，模型声明covers与来源存在均不能单独证明覆盖完整。
+研究与探针在output/constraint-isolation-research-20261116/，主vault已有对应笔记。
+
+Stack a4运行e005dcbe4665的诊断已按用户提供的官方断言重新核对。六项可在原始应用、
+逐例新库上复现，REQ-6.4仍待完整函数与当时trace。原先把评测后导出库的测试记录归因
+为交付前调试污染的结论已撤回，禁止据此新增数据库清理或重置。权威复核记录为
+output/stackoverflow-platform-a4/Stack-a4官方断言复核.md，25项应用源码及构建文件与原ZIP哈希一致。
+六项分别为品牌可见文本、资料字段精确文本、Viewed与头像语义、edited反馈、匿名评论入口、
+投票父问题标题。第102步向冻结目录写入复现脚本、第118步TEST_SUITE_CHANGED有直接轨迹依据。
+BookStack a5模板修复的6项针对性测试本次复核通过，完整平台收益仍待验证。
+
+05b送测包为output/releases/Lite 05b Log Preview 20261116 dzs.zip，react入口。
+本次发布校验覆盖源码差异、引擎、版本、文件哈希和忽略规则。

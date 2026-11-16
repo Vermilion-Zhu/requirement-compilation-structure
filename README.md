@@ -388,7 +388,7 @@ uv run python scripts/evaluate_react.py input -o outputs/fresh-trial --external-
 
 ### 发布版本、提交和试验轮次
 
-- `pyproject.toml` 的 `project.version` 为 Agent 发布版本的唯一配置来源，采用 PEP 440。当前开发候选为 `0.1.0a5`，历史版本包括 `0.1.0a1`、`0.1.0a2`、`0.1.0a3` 和 `0.1.0a4`。
+- `pyproject.toml` 的 `project.version` 为 Agent 发布版本的唯一配置来源，采用 PEP 440。当前候选展示名为 `Lite 05b`，包内版本为 `0.1.0a5.post1`。`Lite 05a` 对应 `0.1.0a5` 的模板绑定修复，05b 增加模型输入日志精简及其回归测试。后续功能修改继续递增 alpha 序号。
 - 每个对外送测版本分配递增版本号。后续提示词、生成逻辑或测试语义调整递增 alpha 序号，较大的架构实验可进入 `0.2.0a1`。
 - 轻量框架统一使用 `Lite` 标识，版本展示如 `Lite 0.1.0a3`，后续标签采用 `lite-v0.1.0a3`。数值版本继续由 `pyproject.toml` 管理。历史标签 `react-v0.1.0a1`、`react-v0.1.0a2` 对应各自的已发布快照。
 - `keep-v6-auto`、`bookstack-v3-auto`、`focused-v6` 是试验目录名称，一次源码版本可以对应多个试验。历史轮次通过原有提交和指纹追踪。

@@ -300,6 +300,20 @@ class ConsoleLogging(unittest.TestCase):
             "Reported tokens | input: 1,200 | cached input: unavailable | output: 0 | total: 1,200")
         self.assertNotIn("tokens", _input_summary({"model": "test", "messages": [{"role": "user", "content": "Hello"}]}))
 
+    def test_long_conversation_summary_only_lists_recent_messages(self):
+        messages = [{"role": "system", "content": "Instructions"}]
+        for index in range(32):
+            messages.extend([
+                {"role": "assistant", "content": "{}"},
+                {"role": "user", "content": json.dumps({f"observations_{index}": []})},
+            ])
+        summary = _input_summary({"model": "test", "messages": messages})
+        self.assertIn("Messages: 65", summary)
+        self.assertIn("Earlier messages: 63", summary)
+        self.assertIn("observations_31", summary)
+        self.assertNotIn("observations_30", summary)
+        self.assertEqual(len(summary.splitlines()), 4)
+
     def test_usage_cache_counts_survive_sdk_parsing_and_reach_logs(self):
         for extra, expected in [
             ({"prompt_tokens_details": {"cached_tokens": 0}}, "0"),

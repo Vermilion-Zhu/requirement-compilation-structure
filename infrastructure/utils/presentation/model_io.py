@@ -108,7 +108,9 @@ def http_client() -> httpx.Client:
 def _input_summary(arguments: dict) -> str:
     messages = arguments.get("messages", [])
     lines = [f"Model: {arguments.get('model')} | Messages: {len(messages)}"]
-    for message in messages:
+    if len(messages) > 2:
+        lines.append(f"Earlier messages: {len(messages) - 2} | showing latest 2")
+    for message in messages[-2:]:
         content = message.get("content", "")
         if isinstance(content, str):
             line = str(message["role"])
@@ -142,9 +144,9 @@ def _usage_summary(usage: dict) -> str:
 
 
 def _input_view(arguments):
-    """Show bounded literal prompts and a file access inventory, excluding image data."""
+    """Preview recent messages and file access while retaining full requests in the audit."""
     views = [Text(_input_summary(arguments))]
-    for message in arguments.get("messages", [])[:6]:
+    for message in arguments.get("messages", [])[-2:]:
         prompt = _message_text(message)
         views.append(Panel(Text(preview(prompt, max_lines=10, max_chars=1000)),
             title=Text(str(message.get("role", "message"))), border_style="dim blue"))
