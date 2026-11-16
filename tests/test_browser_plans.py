@@ -49,6 +49,147 @@ description: 'Click Save to show "Saved"(role=status) with "Undo"(role=button). 
         self.assertIn('"title": "Save and undo"', source)
         self.assertIn('test(plan.requirement_id + " / " + plan.title', source)
 
+    def template_plan(self, label, variables=None, **target_options):
+        original = {'id': 'R', 'description': f'The parent action uses the actual object name: "{label}"(role=button).'}
+        (self.input / 'requirements.yaml').write_text(yaml.safe_dump(original, allow_unicode=True), encoding='utf-8')
+        self.raw, self.contracts = compile_requirements(self.input)
+        return {'cases': [{'requirement_id': 'R', 'title': 'Object identity',
+            'source': 'requirements.yaml#/description', 'variables': variables or {},
+            'steps': [{'op': 'goto', 'url': '/'},
+                      {'op': 'expect', 'target': {'declaration': 'UI-1', **target_options}, 'check': 'visible'}]}]}
+
+    def test_all_unbound_declaration_slots_are_rejected(self):
+        for slot in ('item', 'item.name', 'item_name', 'item name', 'containing shelf name',
+                     '书架名称', '书架 名称', 'item-name'):
+            with self.subTest(slot=slot):
+                plan = self.template_plan('{' + slot + '}')
+                with self.assertRaisesRegex(ValueError, 'template'):
+                    validate_plan(self.raw, self.contracts, plan)
+
+    def test_explicit_bindings_support_descriptive_slots_and_preserve_input(self):
+        plan = self.template_plan('{containing shelf name} / {item-name} / {书架名称}',
+            {'shelf': {'value': 'Shelf A'}, 'item': {'value': 'Book A'}},
+            bindings={'containing shelf name': 'shelf', 'item-name': 'item', '书架名称': 'shelf'})
+        original = deepcopy(plan)
+        cases = validate_plan(self.raw, self.contracts, plan)
+        self.assertEqual(cases[0]['steps'][1]['target']['bindings']['item-name'], 'item')
+        self.assertEqual(plan, original)
+
+    def test_existing_identifier_slots_keep_implicit_bindings(self):
+        plan = self.template_plan('{item.name}', {'item.name': {'value': 'Book A'}})
+        validate_plan(self.raw, self.contracts, plan)
+
+    def test_explicit_literal_name_override_replaces_template_requirements(self):
+        original = {'id': 'R', 'description':
+            '"{item name}"(role=button). Its accessible name is "Parent shelf".'}
+        (self.input / 'requirements.yaml').write_text(yaml.safe_dump(original), encoding='utf-8')
+        raw, contracts = compile_requirements(self.input)
+        plan = {'name_resolutions': {'UI-1': {'name': 'Parent shelf',
+            'source': 'requirements.yaml#/description', 'evidence': 'Its accessible name is "Parent shelf".'}},
+            'cases': [{'requirement_id': 'R', 'title': 'Explicit name', 'source': 'requirements.yaml#/description',
+                'steps': [{'op': 'goto', 'url': '/'},
+                          {'op': 'expect', 'target': {'declaration': 'UI-1'}, 'check': 'visible'}]}]}
+        validate_plan(raw, contracts, plan)
+
+    def test_invalid_template_bindings_are_rejected(self):
+        for bindings in (None, [], {'unknown slot': 'shelf'}, {'containing shelf name': 'missing'},
+                         {'containing shelf name': '${shelf}'}, {'containing shelf name': 5}):
+            with self.subTest(bindings=bindings):
+                plan = self.template_plan('{containing shelf name}', {'shelf': {'value': 'Shelf A'}},
+                                          bindings=bindings)
+                with self.assertRaises(ValueError):
+                    validate_plan(self.raw, self.contracts, plan)
+        plan = self.plan()
+        plan['cases'][0]['steps'][1]['target']['bindings'] = {'name': 'shelf'}
+        with self.assertRaises(ValueError):
+            validate_plan(self.raw, self.contracts, plan)
+
+    def test_malformed_declaration_slots_are_rejected(self):
+        for label in ('{}', '{missing', 'missing}', '{{name}}', '{ }'):
+            with self.subTest(label=label):
+                plan = self.template_plan(label, {'name': {'value': 'Shelf A'}})
+                with self.assertRaisesRegex(ValueError, 'template'):
+                    validate_plan(self.raw, self.contracts, plan)
+
+    def test_bindings_cover_implicit_container_templates(self):
+        (self.input / 'requirements.yaml').write_text(yaml.safe_dump({'id': 'R', 'description':
+            'Show "{parent name}"(role=region) with "{item name}"(role=button).'}), encoding='utf-8')
+        raw, contracts = compile_requirements(self.input)
+        plan = {'cases': [{'requirement_id': 'R', 'title': 'Contained identity',
+            'source': 'requirements.yaml#/description',
+            'variables': {'parent': {'value': 'Shelf A'}, 'item': {'value': 'Book A'}},
+            'steps': [{'op': 'goto', 'url': '/'}, {'op': 'expect', 'check': 'visible',
+                'target': {'declaration': 'UI-2', 'bindings': {'parent name': 'parent', 'item name': 'item'}}}]}]}
+        validate_plan(raw, contracts, plan)
+        del plan['cases'][0]['steps'][1]['target']['bindings']['parent name']
+        with self.assertRaisesRegex(ValueError, 'template'):
+            validate_plan(raw, contracts, plan)
+
+    @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
+    def test_template_runtime_accepts_bound_names_and_rejects_literal_mutants(self):
+        raw = {'id': 'R', 'description': '\n'.join([
+            '"{shelfName}"(role=button).', '"{containing shelf name}"(role=button).',
+            '"{书架名称}"(role=button).', '"{constructor}"(role=button).',
+            '"{parent name}"(role=region) with "{item name}"(role=button).'])}
+        (self.input / 'requirements.yaml').write_text(yaml.safe_dump(raw, allow_unicode=True), encoding='utf-8')
+        _, contracts = compile_requirements(self.input)
+        declarations = {item['label']: item['id'] for item in contracts['ui_declarations']}
+        variables = {'shelfName': {'value': 'Shelf A'}, 'other': {'value': 'Shelf B'},
+                     'book': {'value': 'Book A'}, 'literal': {'value': '{literal name}'}}
+        cases, expected = [], {}
+
+        def add_case(title, targets, valid=True):
+            cases.append({'requirement_id': 'R', 'title': title, 'source': 'requirements.yaml#/description',
+                'variables': variables, 'steps': [{'op': 'goto', 'url': '/valid' if valid else '/literal'},
+                    *({'op': 'expect', 'target': target, 'check': 'visible'} for target in targets)]})
+            expected['R / ' + title] = valid
+
+        for label, bindings in [('{shelfName}', {}), ('{containing shelf name}', {'containing shelf name': 'shelfName'}),
+                                ('{书架名称}', {'书架名称': 'shelfName'})]:
+            target = {'declaration': declarations[label], 'bindings': bindings}
+            add_case(label + ' bound', [target])
+            add_case(label + ' literal mutant', [target], valid=False)
+        parent = declarations['{containing shelf name}']
+        add_case('Two objects use separate bindings', [
+            {'declaration': parent, 'bindings': {'containing shelf name': 'shelfName'}},
+            {'declaration': parent, 'bindings': {'containing shelf name': 'other'}}])
+        add_case('Braces in actual data stay literal', [
+            {'declaration': parent, 'bindings': {'containing shelf name': 'literal'}}])
+        add_case('Automatic container binding', [{'declaration': declarations['{item name}'],
+            'bindings': {'parent name': 'shelfName', 'item name': 'book'}}])
+        add_case('Prototype property names bind explicitly', [{'declaration': declarations['{constructor}'],
+            'bindings': {'constructor': 'shelfName'}}])
+        directory = self.root / 'template-suite'
+        compile_plan(self.input, directory, {'cases': cases})
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = ('<button>Shelf A</button><button>Shelf B</button><button>{literal name}</button>'
+                        '<section role="region" aria-label="Shelf A"><button>Book A</button></section>')
+                if self.path == '/literal':
+                    body = '<button>{shelfName}</button><button>{containing shelf name}</button><button>{书架名称}</button>'
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/html; charset=utf-8')
+                self.end_headers()
+                self.wfile.write(('<html><body>' + body + '</body></html>').encode('utf-8'))
+
+            def log_message(self, *_):
+                pass
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            suite = BrowserSuite(directory, Path(os.environ['REACT_PLAYWRIGHT_CLI']),
+                                 channel=os.environ.get('REACT_BROWSER_CHANNEL'), max_failures=0)
+            result = suite(f'http://127.0.0.1:{server.server_port}', self.root / 'template-results', 240)
+            self.assertEqual({case['title']: case['passed'] for case in result['cases']}, expected, result)
+            self.assertEqual(result['kind'], 'ASSERTION_FAILURE')
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
     def test_case_requires_real_assertions_and_requirement_coverage(self):
         for variant in ("no assertion", "missing requirement", "duplicate"):
             plan = self.plan()

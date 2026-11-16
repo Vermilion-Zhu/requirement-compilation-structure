@@ -15,6 +15,7 @@ from infrastructure.utils.files import save_json, save_text
 ACTIONS = {"click", "hover", "fill", "press", "select_option", "check", "uncheck", "expect", "goto", "reload"}
 ASSERTIONS = {"visible", "hidden", "count", "text", "contains_text", "not_contains_text", "value", "attribute", "accessible_name"}
 VARIABLE = re.compile(r"\$\{([\w.]+)\}")
+DECLARATION_SLOT = re.compile(r"\{([^{}]+)\}")
 
 PLAN_INSTRUCTIONS = """Compile original website requirements into executable browser-test plans.
 Return {"cases":[{"requirement_id":"...","source":"requirements.yaml#/...",
@@ -42,6 +43,11 @@ Prefer compiled UI declarations, which enforce declared ownership and default ac
 Declaration targets omit name. If a declaration already supplies container, omit within
 and let the backend apply that ownership. Use within for originally unspecified ownership.
 Declaration templates such as {title} use the case variable named title.
+For descriptive slots such as {containing shelf name}, supply target bindings mapping
+the exact slot to a case variable, e.g. {"declaration":"UI-id",
+"bindings":{"containing shelf name":"shelfName"}}. Bind every slot, including any
+templated automatic container. Bindings contain variable names, without ${...}.
+Each target can bind the same declaration to a different object's variable.
 If an explicit original clause overrides a declaration's default accessible name,
 provide name_resolutions={"UI-id":{"name":"...","source":"requirements.yaml#/...",
 "evidence":"exact original naming clause"}}. An explicitly unnamed element uses name="".
@@ -101,11 +107,13 @@ def validate_plan(raw: dict, contracts: dict, plan: dict) -> list[dict]:
     def target(value, variables, used):
         if not isinstance(value, dict):
             raise ValueError("A UI action needs a target")
-        if set(value) - {"role", "name", "text", "declaration", "within"}:
+        if set(value) - {"role", "name", "text", "declaration", "within", "bindings"}:
             raise ValueError("Unknown target options; use exact semantic selectors and within")
         selectors = sum(key in value for key in ("role", "text", "declaration"))
         if selectors != 1:
             raise ValueError("A target needs exactly one role, text or declaration selector")
+        if "bindings" in value and "declaration" not in value:
+            raise ValueError("Template bindings require a declaration target")
         if "declaration" in value:
             uid = value["declaration"]
             if uid not in declarations:
@@ -114,9 +122,31 @@ def validate_plan(raw: dict, contracts: dict, plan: dict) -> list[dict]:
             if "name" in value or ("within" in value and declaration.get("container")):
                 raise ValueError("Declared names and ownership come from the compiled contract: " + json.dumps(value))
             used.add(uid)
-            names = re.findall(r"\{([\w.]+)\}", declaration["label"] + " " + declaration.get("resolved_accessible_name", ""))
-            if any(name not in variables for name in names):
-                raise ValueError("A declaration template needs its case variables")
+            bindings = value.get("bindings", {})
+            if not isinstance(bindings, dict) or any(not isinstance(key, str) or not isinstance(item, str)
+                                                     for key, item in bindings.items()):
+                raise ValueError("Template bindings must map slots to case variable names")
+            names, chain = set(), set()
+            current = declaration
+            while current is not None:
+                if current["id"] in chain:
+                    raise ValueError("Cyclic declaration containers")
+                chain.add(current["id"])
+                name = current.get("resolved_accessible_name", current.get("default_accessible_name", current["label"]))
+                slots = DECLARATION_SLOT.findall(name)
+                remainder = DECLARATION_SLOT.sub("", name)
+                if "{" in remainder or "}" in remainder or any(not slot.strip() for slot in slots):
+                    raise ValueError("Malformed declaration template")
+                names.update(slots)
+                container = current.get("container")
+                if container and container not in declarations:
+                    raise ValueError("Unknown declaration container")
+                current = declarations.get(container)
+            if bindings.keys() - names:
+                raise ValueError("Template bindings contain unknown slots")
+            missing = sorted(name for name in names if bindings.get(name, name) not in variables)
+            if missing:
+                raise ValueError("Unbound declaration templates: " + ", ".join(missing) + "; use target.bindings")
         for field in ("role", "name", "text"):
             if field in value and (not isinstance(value[field], str) or not value[field]):
                 raise ValueError("Target fields must be nonempty strings")

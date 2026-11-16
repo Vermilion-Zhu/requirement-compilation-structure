@@ -1,12 +1,14 @@
 # Requirement Compiler Lite
 
-本分支面向 ArcBench 网站生成任务，将 `requirements.yaml`、Given/When/Then 验收场景和参考图转换为 React + Express + SQLite 应用。当前 Agent 开发候选版本展示为 **Lite 0.1.0a4**，开发分支为 `experiment/react-lite`。
+本分支面向 ArcBench 网站生成任务，将 `requirements.yaml`、Given/When/Then 验收场景和参考图转换为 React + Express + SQLite 应用。当前 Agent 开发候选版本展示为 **Lite 0.1.0a5**，开发分支为 `experiment/react-lite`。
 
 轻量引擎使用保留原文的需求契约、独立生成的浏览器测试和单会话 ReAct 实现循环。当前送测路径采用结构化测试计划，控制器将计划编译为 Playwright 并冻结后交给实现 Agent 验收。普通 Playwright 源码生成处于可行性实验阶段。
 
 本文记录设计、相对原框架的具体变化、真实实验结果、版本管理和使用方式。详细过程见 [实验记录](REACT_EXPERIMENT.md)，本机产物位置和继续开发事项见 [交接说明](REACT_HANDOFF.md)。
 
 ## 当前验证范围
+
+0.1.0a5 为模板预言修复候选。需求名称中的描述性槽可使用目标级 `bindings` 显式绑定到用例变量，缺失绑定或模板格式错误在编译时拒绝。旧式 `{title}` 模板继续使用同名变量。相关回归90项中85项通过、5项实时浏览器检查在该轮跳过，另行开启新增的1项浏览器检查，10个正反例判断均符合预期。一次真实模型请求生成了REQ-5.6测试和5处显式绑定，与已有其余用例合并后通过35条测试的编译与收集。该检查没有运行网站行为。完整模型生成与平台收益待验证，以下历史成绩保留原版本归属。
 
 | 项目 | 已有证据 |
 | --- | --- |
@@ -386,7 +388,7 @@ uv run python scripts/evaluate_react.py input -o outputs/fresh-trial --external-
 
 ### 发布版本、提交和试验轮次
 
-- `pyproject.toml` 的 `project.version` 为 Agent 发布版本的唯一配置来源，采用 PEP 440。当前开发候选为 `0.1.0a4`，历史版本包括 `0.1.0a1`、`0.1.0a2` 和 `0.1.0a3`。
+- `pyproject.toml` 的 `project.version` 为 Agent 发布版本的唯一配置来源，采用 PEP 440。当前开发候选为 `0.1.0a5`，历史版本包括 `0.1.0a1`、`0.1.0a2`、`0.1.0a3` 和 `0.1.0a4`。
 - 每个对外送测版本分配递增版本号。后续提示词、生成逻辑或测试语义调整递增 alpha 序号，较大的架构实验可进入 `0.2.0a1`。
 - 轻量框架统一使用 `Lite` 标识，版本展示如 `Lite 0.1.0a3`，后续标签采用 `lite-v0.1.0a3`。数值版本继续由 `pyproject.toml` 管理。历史标签 `react-v0.1.0a1`、`react-v0.1.0a2` 对应各自的已发布快照。
 - `keep-v6-auto`、`bookstack-v3-auto`、`focused-v6` 是试验目录名称，一次源码版本可以对应多个试验。历史轮次通过原有提交和指纹追踪。
