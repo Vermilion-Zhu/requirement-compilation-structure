@@ -153,10 +153,12 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
     last_failure = None
     repeated_verifications = 0
     manifest = getattr(acceptance, "manifest", None)
+    uncovered_requirements = set()
     if isinstance(manifest, dict):
         fingerprint = "requirement_sha256" if manifest.get("requirement_sha256") else "source_sha256"
         if manifest.get(fingerprint) and manifest[fingerprint] != contracts[fingerprint]:
             raise ValueError("Acceptance suite was compiled for different requirements")
+        uncovered_requirements.update(manifest.get("uncovered_requirements") or [])
     session_path = output / ".arc/react-session.json"
     session = None
     if resume:
@@ -297,11 +299,16 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                         if evidence:
                             for rid in report["requirements"]:
                                 report["requirements"][rid] = evidence.get("requirements", {}).get(rid, {"status": "UNVERIFIED"})
+                                if rid in uncovered_requirements and report["requirements"][rid]["status"] == "PASSED":
+                                    report["requirements"][rid] = {**report["requirements"][rid], "status": "UNVERIFIED"}
                         if evidence.get("kind") in {"CHECK_ENVIRONMENT_ERROR", "TEST_SUITE_ERROR", "TEST_SUITE_CHANGED"}:
                             report.update(status=evidence["kind"])
                         if result.get("passed"):
                             verified = bool(evidence) and all(item["status"] == "PASSED" for item in report["requirements"].values())
-                            report.update(status="ACCEPTANCE_PASSED" if evidence else "BUILD_AND_STARTUP_PASSED",
+                            status = "BUILD_AND_STARTUP_PASSED"
+                            if evidence:
+                                status = "ACCEPTANCE_PASSED" if verified else "PARTIAL_ACCEPTANCE_PASSED"
+                            report.update(status=status,
                                           behavior_verified=verified, summary=action.get("summary", ""))
                     elif action.get("tool") == "image":
                         from infrastructure.shared.models.vision import VisualModel

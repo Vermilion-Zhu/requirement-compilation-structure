@@ -295,6 +295,27 @@ description: 'Click Save to show "Saved"(role=status) with "Undo"(role=button). 
             with self.subTest(variant=variant), self.assertRaises(ValueError):
                 validate_plan(self.raw, self.contracts, plan)
 
+    def test_case_source_must_identify_its_scenario_and_cannot_cover_a_sibling(self):
+        source = self.input / "requirements.yaml"
+        with source.open(encoding="utf-8") as stream:
+            original = yaml.safe_load(stream)
+        original["scenarios"] = [{"name": title, "steps": [{"Then": "Saved"}]} for title in ("Save", "Undo")]
+        source.write_text(yaml.safe_dump(original), encoding="utf-8")
+        raw, contracts = compile_requirements(self.input)
+        plan = self.plan()
+        with self.assertRaisesRegex(ValueError, "assigned original scenario"):
+            validate_plan(raw, contracts, plan)
+        first, second = "requirements.yaml#/scenarios/0", "requirements.yaml#/scenarios/1"
+        plan["cases"][0]["source"] = first + "/steps/0/Then"
+        with self.assertRaisesRegex(ValueError, second):
+            validate_plan(raw, contracts, plan)
+        plan["cases"].append({**deepcopy(plan["cases"][0]), "title": "Undo only",
+                              "source": second, "scenario_id": first})
+        with self.assertRaisesRegex(ValueError, "scenario ID disagrees"):
+            validate_plan(raw, contracts, plan)
+        plan["cases"][1]["scenario_id"] = second
+        self.assertEqual([case["scenario_id"] for case in validate_plan(raw, contracts, plan)], [first, second])
+
     def test_browser_operations_are_explicit_and_navigation_is_local(self):
         for step in [{"op": "run", "code": "anything"}, {"op": "goto", "url": "https://example.com"},
                      {"op": "goto", "url": "//example.com"}, {"op": "goto", "url": "/\\example.com"}]:

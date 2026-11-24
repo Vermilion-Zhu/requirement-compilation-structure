@@ -130,4 +130,18 @@ def compile_requirements(directory: Path) -> tuple[dict, dict]:
                 "Explicit original role, name and visible-text requirements take precedence.",
         },
     }
+    implementation_ids = set(compiled["implementation_ids"])
+    scenario_sources = {}
+    for contract in contracts:
+        rid = contract["id"]
+        if rid not in implementation_ids:
+            continue
+        scenarios = contract.get("scenarios")
+        sources = []
+        if isinstance(scenarios, list):
+            sources = [f"{contract['source']}/scenarios/{index}"
+                       for index, scenario in enumerate(scenarios) if isinstance(scenario, dict)]
+        for source in sources or [contract["source"]]:
+            scenario_sources[source] = rid
+    compiled["scenario_sources"] = scenario_sources
     return raw, compiled

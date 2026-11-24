@@ -20,7 +20,11 @@ DECLARATION_SLOT = re.compile(r"\{([^{}]+)\}")
 PLAN_INSTRUCTIONS = """Compile original website requirements into executable browser-test plans.
 Return {"cases":[{"requirement_id":"...","source":"requirements.yaml#/...",
 "title":"...","variables":{"title":{"value":"example","unique":true}},"steps":[...]}]}.
-Cover every implementation_id with real assertions. Each case must independently prepare
+Cover every key of scenario_sources with real assertions. Cite the assigned scenario pointer
+or a clause beneath it in each case's source. A requirement without explicit scenarios uses
+its requirement pointer or a clause beneath it. Use distinct case titles within a requirement.
+If given missing_scenarios for correction, return cases only for those pointers.
+Each case must independently prepare
 its own records through the UI. Use variables for isolated identities and reference them
 as ${title} in strings. Literal content variables can omit unique.
 For format-constrained values, place ${unique} inside a valid value template, such as
@@ -115,14 +119,15 @@ def resolve_names(raw: dict, contracts: dict, resolutions: dict) -> dict:
     return declarations
 
 
-def validate_plan(raw: dict, contracts: dict, plan: dict) -> list[dict]:
+def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=True) -> list[dict]:
     if not isinstance(plan, dict):
         raise ValueError("A browser-test plan must be an object")
     cases = deepcopy(plan.get("cases"))
-    if not isinstance(cases, list) or not cases:
+    if not isinstance(cases, list) or (require_coverage and not cases):
         raise ValueError("A test plan needs cases")
     known = set(contracts["implementation_ids"])
     owners = {item["id"]: item["source"] for item in contracts["contracts"]}
+    scenario_sources = contracts["scenario_sources"]
     declarations = resolve_names(raw, contracts, plan.get("name_resolutions", {}))
     seen = set()
 
@@ -139,12 +144,11 @@ def validate_plan(raw: dict, contracts: dict, plan: dict) -> list[dict]:
         references = set()
         if "declaration" in value:
             uid = value["declaration"]
-            if uid not in declarations:
+            if not isinstance(uid, str) or uid not in declarations:
                 raise ValueError("Unknown UI declaration")
             declaration = declarations[uid]
             if "name" in value or ("within" in value and declaration.get("container")):
                 raise ValueError("Declared names and ownership come from the compiled contract: " + json.dumps(value))
-            used.add(uid)
             bindings = value.get("bindings", {})
             if not isinstance(bindings, dict) or any(not isinstance(key, str) or not isinstance(item, str)
                                                      for key, item in bindings.items()):
@@ -155,6 +159,7 @@ def validate_plan(raw: dict, contracts: dict, plan: dict) -> list[dict]:
                 if current["id"] in chain:
                     raise ValueError("Cyclic declaration containers")
                 chain.add(current["id"])
+                used.add(current["id"])
                 name = current.get("resolved_accessible_name", current.get("default_accessible_name", current["label"]))
                 slots = DECLARATION_SLOT.findall(name)
                 remainder = DECLARATION_SLOT.sub("", name)
@@ -183,7 +188,8 @@ def validate_plan(raw: dict, contracts: dict, plan: dict) -> list[dict]:
         return references
 
     for case in cases:
-        if not isinstance(case, dict) or case.get("requirement_id") not in known or not isinstance(case.get("title"), str) or not case["title"]:
+        if (not isinstance(case, dict) or not isinstance(case.get("requirement_id"), str)
+                or case["requirement_id"] not in known or not isinstance(case.get("title"), str) or not case["title"]):
             raise ValueError("Each case needs a known requirement and title")
         identity = (case["requirement_id"], case["title"])
         if identity in seen:
@@ -194,6 +200,15 @@ def validate_plan(raw: dict, contracts: dict, plan: dict) -> list[dict]:
         if not isinstance(source, str) or not (source == owner or source.startswith(owner + "/")):
             raise ValueError("A case must cite its original requirement")
         resolve_source(raw, source)
+        source_owner = max((pointer for pointer in owners.values()
+                            if source == pointer or source.startswith(pointer + "/")), key=len)
+        scenario_id = next((pointer for pointer, rid in scenario_sources.items() if rid == case["requirement_id"]
+                            and (source == pointer or source.startswith(pointer + "/"))), None)
+        if source_owner != owner or scenario_id is None:
+            raise ValueError("A case must cite its assigned original scenario")
+        if "scenario_id" in case and case["scenario_id"] != scenario_id:
+            raise ValueError("The scenario ID disagrees with the original source pointer")
+        case["scenario_id"] = scenario_id
         variables = case.get("variables", {})
         if not isinstance(variables, dict) or any(not isinstance(item, dict) or not isinstance(item.get("value"), str)
                 or ("unique" in item and not isinstance(item["unique"], bool)) for item in variables.values()):
@@ -215,9 +230,11 @@ def validate_plan(raw: dict, contracts: dict, plan: dict) -> list[dict]:
         unique_names = {name for name, item in variables.items() if item.get("unique")}
         supplied_variables = set()
         assertions = 0
-        for step in steps:
-            if not isinstance(step, dict) or step.get("op") not in ACTIONS:
-                raise ValueError("Unknown browser-test operation")
+        for index, step in enumerate(steps, 1):
+            operation = step.get("op") if isinstance(step, dict) else None
+            if not isinstance(operation, str) or operation not in ACTIONS:
+                raise ValueError(f"{scenario_id}, step {index}: Unknown browser-test operation {operation!r}. "
+                                 f"Allowed: {', '.join(sorted(ACTIONS))}")
             if "within" in step:
                 scope = step.pop("within")
                 selector = step.get("target")
@@ -252,7 +269,7 @@ def validate_plan(raw: dict, contracts: dict, plan: dict) -> list[dict]:
             if step["op"] == "expect":
                 assertions += 1
                 check = step.get("check")
-                if check not in ASSERTIONS:
+                if not isinstance(check, str) or check not in ASSERTIONS:
                     raise ValueError("Unknown browser assertion")
                 value = step.get("value")
                 if check == "count" and (type(value) is not int or value < 0):
@@ -282,16 +299,24 @@ def validate_plan(raw: dict, contracts: dict, plan: dict) -> list[dict]:
         if not assertions:
             raise ValueError("Each case needs an executable assertion")
         case["ui_checks"] = sorted(used)
-    missing = known - {case["requirement_id"] for case in cases}
-    if missing:
-        raise ValueError("Missing requirement cases: " + ", ".join(sorted(missing)))
+    if require_coverage:
+        missing_requirements = known - {case["requirement_id"] for case in cases}
+        if missing_requirements:
+            raise ValueError("Missing requirement cases: " + ", ".join(sorted(missing_requirements)))
+        missing = scenario_sources.keys() - {case["scenario_id"] for case in cases}
+        if missing:
+            raise ValueError("Missing scenario cases: " + ", ".join(sorted(missing)))
     return cases
 
 
-def compile_plan(requirements: Path, output: Path, plan: dict) -> dict:
+def compile_plan(requirements: Path, output: Path, plan: dict, *, require_coverage=True) -> dict:
     """Produce code and its evidence manifest from the same validated case objects."""
     raw, contracts = compile_requirements(requirements)
-    cases = validate_plan(raw, contracts, plan)
+    cases = validate_plan(raw, contracts, plan, require_coverage=require_coverage)
+    if not cases:
+        raise ValueError("A compiled test suite needs at least one valid case")
+    scenario_sources = contracts["scenario_sources"]
+    missing = sorted(scenario_sources.keys() - {case["scenario_id"] for case in cases})
     output = output.resolve()
     if output.exists() or output.is_relative_to(requirements.resolve()) or requirements.resolve().is_relative_to(output):
         raise ValueError("Use a new test-plan output separate from the original input")
@@ -314,10 +339,11 @@ def compile_plan(requirements: Path, output: Path, plan: dict) -> dict:
     report = {"status": "COMPILED_PLAN", "source_sha256": contracts["source_sha256"],
               "compiler": fingerprint(PLAN_INSTRUCTIONS),
               "requirement_sha256": contracts["requirement_sha256"],
-              "cases": [{"requirement_id": case["requirement_id"], "source": case["source"],
+              "cases": [{"requirement_id": case["requirement_id"], "source": case["source"], "scenario_id": case["scenario_id"],
                          "file": "acceptance.spec.ts", "title": case["requirement_id"] + " / " + case["title"],
                          "ui_checks": case["ui_checks"], "step_count": len(case["steps"])} for case in cases],
-              "uncovered_requirements": [], "files": {}}
+              "uncovered_scenarios": missing,
+              "uncovered_requirements": sorted({scenario_sources[source] for source in missing}), "files": {}}
     used = {uid for case in cases for uid in case["ui_checks"]}
     report["unchecked_ui_declarations"] = [item for item in contracts["ui_declarations"] if item["id"] not in used]
     output.mkdir(parents=True)

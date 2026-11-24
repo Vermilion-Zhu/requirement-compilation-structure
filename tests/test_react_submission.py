@@ -60,27 +60,32 @@ class ReactSubmissionTests(unittest.TestCase):
         implementation = json.loads((self.output / ".arc/react-report.json").read_text())
         self.assertTrue(implementation["acceptance_source_hashes"])
 
-    def test_collection_failure_prevents_application_generation(self):
+    def test_collection_failure_keeps_its_error_and_allows_unverified_implementation(self):
         with patch("infrastructure.react_agent.submission.BrowserSuite.collect",
                    return_value={"passed": False, "kind": "TEST_SUITE_ERROR"}):
-            report = self.compile()
-        self.assertEqual(report["status"], "TEST_SUITE_ERROR")
-        self.implementation.generate.assert_not_called()
-        self.assertFalse((self.output / "package.json").exists())
+            report = self.compile(checker=lambda *_: {"passed": True})
+        self.assertEqual(report["collection"]["kind"], "TEST_SUITE_ERROR")
+        self.assertEqual(report["status"], "BUILD_AND_STARTUP_PASSED")
+        self.assertFalse(report["behavior_verified"])
+        self.implementation.generate.assert_called()
+        self.assertTrue((self.output / "package.json").exists())
 
-    def test_invalid_plan_or_transport_failure_is_retained_without_implementation(self):
-        for failure in ("invalid plan", "transport"):
-            with self.subTest(failure=failure):
-                if failure == "invalid plan":
-                    self.tests.generate.return_value = ({"cases": []}, {})
-                else:
-                    self.tests.generate.side_effect = RuntimeError("provider unavailable")
-                with self.assertRaises((ValueError, RuntimeError)):
-                    self.compile()
-                self.implementation.generate.assert_not_called()
-                report = json.loads((self.output / ".arc/react-submission.json").read_text())
-                self.assertEqual(report["status"], "FAILED")
-                self.assertFalse(report["behavior_verified"])
+    def test_invalid_plan_without_any_valid_cases_allows_unverified_implementation(self):
+        self.tests.generate.return_value = ({"cases": []}, {})
+        report = self.compile(checker=lambda *_: {"passed": True})
+        self.implementation.generate.assert_called()
+        self.assertEqual(report["collection"]["kind"], "NO_VALID_CASES")
+        self.assertEqual(report["uncovered_scenarios"], ["requirements.yaml#"])
+        self.assertFalse(report["behavior_verified"])
+
+    def test_unexpected_compiler_error_is_retained_and_propagated(self):
+        self.tests.generate.side_effect = RuntimeError("compiler failure")
+        with self.assertRaisesRegex(RuntimeError, "compiler failure"):
+            self.compile()
+        self.implementation.generate.assert_not_called()
+        report = json.loads((self.output / ".arc/react-submission.json").read_text())
+        self.assertEqual(report["status"], "FAILED")
+        self.assertFalse(report["behavior_verified"])
 
     def test_test_generation_exhausts_shared_deadline_before_implementation(self):
         clock = [0]
@@ -97,13 +102,55 @@ class ReactSubmissionTests(unittest.TestCase):
         self.tests.generate.side_effect = [({"cases": []}, {}), (self.plan, {})]
         with patch("infrastructure.react_agent.submission.BrowserSuite.collect",
                    return_value={"passed": False, "kind": "TEST_SUITE_ERROR"}):
-            report = self.compile()
+            report = self.compile(checker=lambda *_: {"passed": True})
         self.assertEqual(self.tests.generate.call_count, 2)
         self.assertEqual(len(report["test_generation"]["attempts"]), 2)
         self.assertIn("validation_error", self.tests.generate.call_args.args[0][-1]["content"])
         self.assertTrue((Path(report["evidence"]) / "test-proposal-1.json").is_file())
         self.assertTrue((Path(report["evidence"]) / "test-proposal-2.json").is_file())
-        self.implementation.generate.assert_not_called()
+        self.implementation.generate.assert_called()
+
+    def write_two_scenarios(self):
+        requirement = {"id": "R", "description": "Show Hello", "scenarios": [
+            {"name": title, "steps": [{"Given": "Home", "When": title, "Then": "Hello"}]}
+            for title in ("First visit", "Return visit")]}
+        (self.input / "requirements.yaml").write_text(json.dumps(requirement), encoding="utf-8")
+        return [{**self.plan["cases"][0], "title": item["name"], "source": f"requirements.yaml#/scenarios/{index}"}
+                for index, item in enumerate(requirement["scenarios"])]
+
+    def test_retry_only_requests_missing_scenario_and_keeps_first_result(self):
+        first, second = self.write_two_scenarios()
+        self.tests.generate.side_effect = [({"cases": [first]}, {}), ({"cases": [second]}, {})]
+        with patch("infrastructure.react_agent.submission.BrowserSuite.collect",
+                   return_value={"passed": True}):
+            report = self.compile(checker=lambda *_: {"passed": True, "acceptance": {
+                "passed": True, "requirements": {"R": {"status": "PASSED"}}}})
+        self.assertEqual(self.tests.generate.call_count, 2)
+        retry = self.tests.generate.call_args.args[0]
+        self.assertEqual(len(retry), 2)
+        self.assertEqual(json.loads(retry[-1]["content"])["missing_scenarios"], [second["source"]])
+        manifest = json.loads((Path(report["evidence"]) / "tests/acceptance-manifest.json").read_text())
+        self.assertEqual([case["scenario_id"] for case in manifest["cases"]], [first["source"], second["source"]])
+        self.assertTrue(report["behavior_verified"])
+
+    def test_invalid_operation_leaves_partial_suite_without_claiming_full_verification(self):
+        first, second = self.write_two_scenarios()
+        second["steps"] = [second["steps"][0], {"op": "doubleClick"}]
+        self.tests.generate.side_effect = [({"cases": [first, second]}, {}), ({"cases": [second]}, {})]
+        with patch("infrastructure.react_agent.submission.BrowserSuite.collect",
+                   return_value={"passed": True}):
+            report = self.compile(checker=lambda *_: {"passed": True, "acceptance": {
+                "passed": True, "requirements": {"R": {"status": "PASSED"}}}})
+        self.implementation.generate.assert_called()
+        manifest = json.loads((Path(report["evidence"]) / "tests/acceptance-manifest.json").read_text())
+        self.assertEqual([case["scenario_id"] for case in manifest["cases"]], [first["source"]])
+        self.assertEqual(manifest["uncovered_scenarios"], [second["source"]])
+        self.assertEqual(report["uncovered_scenarios"], [second["source"]])
+        self.assertEqual(report["status"], "PARTIAL_ACCEPTANCE_PASSED")
+        self.assertFalse(report["behavior_verified"])
+        error = report["test_generation"]["attempts"][0]["validation_error"]
+        for detail in (second["source"], "step 2", "doubleClick"):
+            self.assertIn(detail, error)
 
     def test_public_entrypoint_selects_experiment_and_preserves_default_engine(self):
         args = [str(self.input), "-o", str(self.output)]
@@ -183,13 +230,12 @@ class ReactSubmissionTests(unittest.TestCase):
         self.assertTrue(all(batch["ui_declarations"] == contracts["ui_declarations"] for batch in batches))
         def generate(messages, *args, **kwargs):
             batch = json.loads(messages[0]["content"])
-            owners = {item["id"]: item["source"] for item in batch["contracts"]}
-            return {"cases": [{**self.plan["cases"][0], "requirement_id": rid, "source": owners[rid]}
-                              for rid in batch["implementation_ids"]]}, {}
+            return {"cases": [{**self.plan["cases"][0], "requirement_id": rid, "source": source, "title": source}
+                              for source, rid in batch["scenario_sources"].items()]}, {}
         self.tests.generate.side_effect = generate
         with patch("infrastructure.react_agent.submission.BrowserSuite.collect",
                    return_value={"passed": False, "kind": "TEST_SUITE_ERROR"}):
-            report = self.compile()
+            report = self.compile(checker=lambda *_: {"passed": True})
         self.assertEqual(report["test_generation"]["batches"], 2)
         manifest = json.loads((Path(report["evidence"]) / "tests/acceptance-manifest.json").read_text())
         self.assertEqual({case["requirement_id"] for case in manifest["cases"]}, {"R0", "R1", "R2"})
