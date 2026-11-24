@@ -146,7 +146,7 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
     requirements_count = len(contracts["implementation_ids"])
     scenarios_count = sum(len(c.get("scenarios", [])) for c in contracts["contracts"] if isinstance(c.get("scenarios"), list))
     initial_steps = max(1, 2 * requirements_count + scenarios_count)
-    hard_step_limit = max_steps if max_steps is not None else max(120, 2 * initial_steps)
+    hard_step_limit = max_steps if max_steps is not None else initial_steps + (initial_steps + 1) // 2
     step_limit = max_steps if max_steps is not None else initial_steps
     progress_revision = 0
     progress_passed = 0

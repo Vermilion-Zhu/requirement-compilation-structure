@@ -53,6 +53,18 @@ class ReactAgentTests(unittest.TestCase):
         self.assertEqual(report["status"], "BUILD_AND_STARTUP_PASSED")
         self.assertEqual(report["steps"], 3)
 
+    def test_default_loop_stops_at_one_and_a_half_times_initial_steps(self):
+        (self.input / "requirements.yaml").write_text(
+            "id: R\nscenarios:\n- id: S\n  steps:\n  - id: A\n    Then: The note appears\n", encoding="utf-8")
+        writes = [{"actions": [{"tool": "write", "path": "progress.txt", "content": str(index)}]}
+                  for index in range(1, 7)]
+        model, report = self.run_agent([*writes, {"actions": [{"tool": "finish"}]}],
+                                       checker=lambda *_: {"passed": True})
+        self.assertEqual(report["absolute_max_steps"], 5)
+        self.assertEqual(report["status"], "STEP_LIMIT")
+        self.assertEqual(len(model.requests), 5)
+        self.assertEqual((self.output / "progress.txt").read_text(encoding="utf-8"), "5")
+
     def test_identical_writes_do_not_count_as_progress(self):
         workspace = self.workspace()
         action = {"tool": "write", "path": "a.txt", "content": "same"}
