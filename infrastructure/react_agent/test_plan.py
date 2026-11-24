@@ -337,8 +337,8 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                         raise ValueError("Order checks use item targets, without a separate key or value")
                     items = step.get("items")
                     if check == "relative_order":
-                        if not isinstance(items, list) or not 2 <= len(items) <= 20:
-                            raise ValueError("Relative order needs between two and twenty record targets")
+                        if not isinstance(items, list) or len(items) < 2:
+                            raise ValueError("Relative order needs at least two record targets")
                     else:
                         if step.get("comparison") not in ("nondecreasing", "nonincreasing"):
                             raise ValueError("Numeric order needs a nondecreasing or nonincreasing comparison")
