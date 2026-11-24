@@ -13,7 +13,7 @@ from infrastructure.utils.files import save_json, save_text
 
 
 ACTIONS = {"click", "hover", "fill", "press", "select_option", "check", "uncheck", "expect", "goto", "reload"}
-ASSERTIONS = {"visible", "hidden", "count", "text", "contains_text", "not_contains_text", "value", "attribute", "accessible_name"}
+ASSERTIONS = {"visible", "hidden", "count", "text", "contains_text", "not_contains_text", "value", "attribute", "accessible_name", "record_keys"}
 VARIABLE = re.compile(r"\$\{([\w.]+)\}")
 DECLARATION_SLOT = re.compile(r"\{([^{}]+)\}")
 
@@ -28,10 +28,14 @@ user+${unique}@example.com with unique=true. The marker becomes hexadecimal iden
 text, while ordinary unique titles receive a bracketed suffix. Preserve field format,
 length limits and negative test data. Fixed seed credentials must remain literal.
 Keep actions grounded in original Given/When/Then outcomes. Cover identity, rejection
-and reload when required.
+and reload when required. Keep reload and actions that open a form in the source order.
+When the source opens a record, reloads, then opens its editor, verify the editor fields
+after that sequence.
 Apply website_defaults to properties the original source leaves unspecified, including action roles.
 After asynchronous submissions, assert the original success state before continuing navigation.
-Scope navigation to its navigation landmark when the same label also occurs in breadcrumbs.
+Scope clicks on global navigation links to the primary navigation landmark, even on detail pages.
+If the source allows different pages after an action, return through the stated entry path
+and reach the common destination from there. Avoid a click available in only one allowed state.
 Start each case with goto using the original entry path.
 
 Steps have op and relevant fields. goto uses url (same-origin path), reload has no target.
@@ -52,9 +56,27 @@ If an explicit original clause overrides a declaration's default accessible name
 provide name_resolutions={"UI-id":{"name":"...","source":"requirements.yaml#/...",
 "evidence":"exact original naming clause"}}. An explicitly unnamed element uses name="".
 Actions are click, hover, fill (value), press (value), select_option (value), check, uncheck.
-Assertions use op=expect, check=visible|hidden|count|text|contains_text|not_contains_text|value|attribute|accessible_name.
+A click uses its target only. Put its actual label in target, never in a value field.
+For a record from the given initial state, use its fixed name. A unique name must
+refer to a record already created earlier in that case.
+Assertions use op=expect, check=visible|hidden|count|text|contains_text|not_contains_text|value|attribute|accessible_name|record_keys.
+For a table whose original source specifies independently readable record identities
+and the expected complete result set, use record_keys. Select the table itself
+with target={"role":"table"}, or use the named region containing the table. A title
+or heading does not scope the table. Set key to the identity column's public header
+and put identity strings in value. Use comparison="members" for an unordered set
+and "ordered" for an explicit sort. Check the order after each sort action.
+Example: {"op":"expect","check":"record_keys","target":{"role":"table"},
+"key":"Reference","comparison":"ordered","value":["Order A","Order B"]}.
 Text/value/name assertions use value. Count uses a nonnegative integer value.
 Attribute assertions additionally use key, such as aria-pressed, with a string value.
+When a case fills a create/edit text field or checks its persisted value, also emit one
+expect/attribute check with key="placeholder" for its empty-field hint. Use explicit hint text
+verbatim. For a descriptive textbox name such as "Report title" or "Describe the issue",
+assert that same text by default even if the source only names the textbox. A generic label
+such as "Name" alone does not establish a hint. If the source says no placeholder, omit
+the attribute check; an empty attribute value does not assert absence. Check each hint once
+per form state in the batch, independently of the accessible name and prefilled value.
 visible checks visibility. Assert required visible messages separately using text or
 contains_text. A region's accessible name identifies it; numeric status counters and
 other dynamic content need assertions derived from their original expected values.
@@ -114,6 +136,7 @@ def validate_plan(raw: dict, contracts: dict, plan: dict) -> list[dict]:
             raise ValueError("A target needs exactly one role, text or declaration selector")
         if "bindings" in value and "declaration" not in value:
             raise ValueError("Template bindings require a declaration target")
+        references = set()
         if "declaration" in value:
             uid = value["declaration"]
             if uid not in declarations:
@@ -147,13 +170,17 @@ def validate_plan(raw: dict, contracts: dict, plan: dict) -> list[dict]:
             missing = sorted(name for name in names if bindings.get(name, name) not in variables)
             if missing:
                 raise ValueError("Unbound declaration templates: " + ", ".join(missing) + "; use target.bindings")
+            references.update(bindings.get(name, name) for name in names)
         for field in ("role", "name", "text"):
             if field in value and (not isinstance(value[field], str) or not value[field]):
                 raise ValueError("Target fields must be nonempty strings")
         if "role" in value and VARIABLE.search(value["role"]):
             raise ValueError("Roles must be declared statically")
+        for field in ("name", "text"):
+            references.update(VARIABLE.findall(value.get(field, "")))
         if "within" in value:
-            target(value["within"], variables, used)
+            references.update(target(value["within"], variables, used))
+        return references
 
     for case in cases:
         if not isinstance(case, dict) or case.get("requirement_id") not in known or not isinstance(case.get("title"), str) or not case["title"]:
@@ -185,6 +212,8 @@ def validate_plan(raw: dict, contracts: dict, plan: dict) -> list[dict]:
         if not isinstance(steps[0], dict) or steps[0].get("op") != "goto":
             raise ValueError("Each fresh browser case must start with navigation")
         used = set()
+        unique_names = {name for name, item in variables.items() if item.get("unique")}
+        supplied_variables = set()
         assertions = 0
         for step in steps:
             if not isinstance(step, dict) or step.get("op") not in ACTIONS:
@@ -195,16 +224,31 @@ def validate_plan(raw: dict, contracts: dict, plan: dict) -> list[dict]:
                 if not isinstance(selector, dict) or selector.get("within", scope) != scope:
                     raise ValueError("Conflicting or missing target for step scope")
                 selector["within"] = scope
-            if set(step) - {"op", "target", "url", "value", "key", "check"}:
+            record_check = step["op"] == "expect" and step.get("check") == "record_keys"
+            fields = {"op", "target", "url", "value", "key", "check"}
+            if record_check:
+                fields.add("comparison")
+            if set(step) - fields:
                 raise ValueError("Unknown browser-step options")
             if step["op"] == "goto":
                 url = step.get("url")
                 if not isinstance(url, str) or not url.startswith("/") or url.startswith("//") or "\\" in url:
                     raise ValueError("Test navigation must use a same-origin path")
+                supplied_variables.update(VARIABLE.findall(url))
             elif step["op"] != "reload":
-                target(step.get("target"), variables, used)
-            if step["op"] in {"fill", "press", "select_option"} and not isinstance(step.get("value"), str):
-                raise ValueError("This action needs a string value")
+                references = target(step.get("target"), variables, used)
+                if step["op"] == "click":
+                    if "value" in step:
+                        raise ValueError("Put the element name in the click target; click does not accept value")
+                    uninjected = (references & unique_names) - supplied_variables
+                    if uninjected:
+                        raise ValueError("Click uses a random identity before supplying it to the page: "
+                                         + ", ".join(sorted(uninjected))
+                                         + ". Use the exact name for a seeded record or create the record first.")
+            if step["op"] in {"fill", "press", "select_option"}:
+                if not isinstance(step.get("value"), str):
+                    raise ValueError("This action needs a string value")
+                supplied_variables.update(VARIABLE.findall(step["value"]))
             if step["op"] == "expect":
                 assertions += 1
                 check = step.get("check")
@@ -213,7 +257,22 @@ def validate_plan(raw: dict, contracts: dict, plan: dict) -> list[dict]:
                 value = step.get("value")
                 if check == "count" and (type(value) is not int or value < 0):
                     raise ValueError("Count assertions need nonnegative integers")
-                if check not in {"visible", "hidden", "count"} and not isinstance(value, str):
+                if record_check:
+                    scope = step["target"]
+                    declaration = declarations.get(scope.get("declaration"))
+                    role = declaration["role"] if declaration else scope.get("role")
+                    named_region = role == "region" and (declaration or scope.get("name"))
+                    if role not in {"table", "grid", "treegrid"} and not named_region:
+                        raise ValueError("Record keys need a table or named region containing the table")
+                    if not isinstance(step.get("key"), str) or not step["key"].strip():
+                        raise ValueError("Record keys need a named identity column")
+                    if step.get("comparison") not in ("members", "ordered"):
+                        raise ValueError("Record keys need a members or ordered comparison")
+                    if not isinstance(value, list) or any(not isinstance(item, str) or not item.strip() for item in value):
+                        raise ValueError("Record keys need a list of nonempty identity strings")
+                    if len({" ".join(item.split()) for item in value}) != len(value):
+                        raise ValueError("Record keys need distinct expected identities")
+                elif check not in {"visible", "hidden", "count"} and not isinstance(value, str):
                     raise ValueError("This assertion needs a string value")
                 if check == "attribute" and (not isinstance(step.get("key"), str) or not step["key"]):
                     raise ValueError("Attribute assertions need a key")

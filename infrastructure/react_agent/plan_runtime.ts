@@ -1,9 +1,10 @@
-import { expect, type Locator, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 
 type Target = { role?: string; name?: string; text?: string; declaration?: string; within?: Target;
   bindings?: Record<string, string> };
-type Step = { op: string; target?: Target; value?: string | number; key?: string; url?: string; check?: string };
+type Step = { op: string; target?: Target; value?: string | number | string[]; key?: string; url?: string;
+  check?: string; comparison?: "members" | "ordered" };
 type Declaration = { id: string; role: string; label: string; container?: string;
   default_accessible_name?: string; resolved_accessible_name?: string };
 export type CasePlan = { requirement_id: string; title: string; source: string;
@@ -43,6 +44,144 @@ function locate(scope: Page | Locator, target: Target, variables: Record<string,
   return parent.getByRole(role as Parameters<Page["getByRole"]>[0], { name, exact: true });
 }
 
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^{}$()|[\]\\]/g, "\\$&");
+}
+
+async function readRecordColumn(scope: Locator, column: string): Promise<{ cells: string[]; issue?: string }> {
+  const named = scope.getByRole("columnheader", { name: column, exact: true });
+  // A native thead can convey column headers without explicit scope or role.
+  const title = new RegExp("^\\s*" + column.trim().split(/\s+/).map(escapeRegExp).join("\\s+") + "\\s*$");
+  const nativeHeaders = scope.locator('thead th:not([role]):not([scope="row"]):not([scope="rowgroup"])')
+    .filter({ hasText: title, visible: true });
+  return named.or(nativeHeaders).evaluateAll(matches => {
+    const headers = matches.filter(header => !header.closest('[aria-hidden="true"]'));
+    const rowSelector = 'tr,[role="row"]';
+    const cellSelector = 'td,th,[role="cell"],[role="gridcell"],[role="rowheader"],[role="columnheader"]';
+    const tableSelector = 'table,[role="table"],[role="grid"],[role="treegrid"]';
+    function cells(row: Element) {
+      return [...row.querySelectorAll(cellSelector)].filter(cell => cell.closest(rowSelector) === row);
+    }
+    function visibleText(node: Node): string {
+      if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? "";
+      if (!(node instanceof Element) || node.matches('[hidden],[aria-hidden="true"],script,style')) return "";
+      const style = getComputedStyle(node);
+      if (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse"
+          || style.opacity === "0") return "";
+      if (node.tagName === "BR") return " ";
+      // CSS layout does not insert a character boundary into the accessible record text.
+      return [...node.childNodes].map(visibleText).join("");
+    }
+    if (headers.length !== 1) return { cells: [], issue: "Identity column matches: " + headers.length };
+    const header = headers[0];
+    const headerRow = header.closest(rowSelector);
+    const table = header.closest(tableSelector);
+    if (!headerRow || !table) return { cells: [], issue: "Identity column has no semantic table row" };
+    const index = cells(headerRow).indexOf(header);
+    if (index < 0) return { cells: [], issue: "Identity column position could not be read" };
+    const rows = [...table.querySelectorAll(rowSelector)].filter(row =>
+      row !== headerRow && row.closest(tableSelector) === table && !row.closest("thead,[aria-hidden=true]")
+      && row.getClientRects().length && getComputedStyle(row).visibility === "visible");
+    return { cells: rows.map(row => {
+      const cell = cells(row)[index];
+      return cell ? visibleText(cell).replace(/\s+/g, " ").trim() : "";
+    }) };
+  });
+}
+
+async function checkRecordKeys(scope: Locator, column: string, expected: string[], ordered: boolean): Promise<void> {
+  const token = (key: string) => new RegExp("(?<![\\p{L}\\p{N}_])"
+    + escapeRegExp(key) + "(?![\\p{L}\\p{N}_])", "u");
+  const matchers = expected.map(key => ({ key, matcher: token(key) }));
+  if (new Set(expected).size !== expected.length || expected.some(key => !key)) {
+    throw new Error("Resolved record identities must be distinct and nonempty");
+  }
+  const compare = (keys: string[]) => ordered ? keys : [...keys].sort();
+  const goal = { keys: compare(expected), unreadable: [], issue: "" };
+  let observed: { keys: string[]; unreadable: { row: number; text: string }[]; issue: string } | undefined;
+  try {
+    await expect.poll(async () => {
+      const result = await readRecordColumn(scope, column);
+      const keys: string[] = [];
+      const unreadable: { row: number; text: string }[] = [];
+      result.cells.forEach((cell, index) => {
+        const exact = expected.includes(cell) ? [cell] : matchers.filter(item => item.matcher.test(cell)).map(item => item.key);
+        if (exact.length === 1) keys.push(exact[0]);
+        else unreadable.push({ row: index + 1, text: cell });
+      });
+      observed = { keys, unreadable, issue: result.issue ?? "" };
+      return { ...observed, keys: compare(keys) };
+    }).toEqual(goal);
+  } catch (error) {
+    if (!observed) throw error;
+    throw new Error("Record keys: " + JSON.stringify({
+      check: "record_keys", column, comparison: ordered ? "ordered" : "members", expected, observed,
+    }), { cause: error });
+  }
+}
+
+function pagePath(page: Page): string {
+  const url = new URL(page.url());
+  const hashRoute = url.hash.startsWith("#/") ? url.hash.split("?")[0] : "";
+  return url.pathname + hashRoute;
+}
+
+function describeStep(step: Step, index: number) {
+  const { op, target, check, key } = step;
+  return { number: index + 1, op, target, check, key };
+}
+
+async function executeStep(page: Page, step: Step, variables: Record<string, string>,
+  declarations: Record<string, Declaration>, applicationURL?: string): Promise<void> {
+  if (step.op === "goto") {
+    const path = interpolate(step.url!, variables);
+    await page.goto(applicationURL ? new URL(path, applicationURL).href : path);
+    return;
+  }
+  if (step.op === "reload") {
+    await page.reload();
+    return;
+  }
+  const target = step.target!;
+  const locator = locate(page, target, variables, declarations);
+  const value = typeof step.value === "string" ? interpolate(step.value, variables) : step.value;
+  switch (step.op) {
+    case "click": await locator.click(); break;
+    case "hover": await locator.hover(); break;
+    case "fill": await locator.fill(value as string); break;
+    case "press": await locator.press(value as string); break;
+    case "select_option": await locator.selectOption(value as string); break;
+    case "check": await locator.check(); break;
+    case "uncheck": await locator.uncheck(); break;
+    case "expect": {
+      const declaration = target.declaration ? declarations[target.declaration] : undefined;
+      const expectedName = declaration?.resolved_accessible_name ?? declaration?.default_accessible_name;
+      if (step.check === "visible" && expectedName !== undefined) {
+        await expect(locator).toHaveAccessibleName(declaredName(expectedName, variables, target.bindings));
+      }
+      switch (step.check) {
+        case "visible": await expect(locator).toBeVisible(); break;
+        case "hidden": await expect(locator).toBeHidden(); break;
+        case "count": await expect(locator).toHaveCount(value as number); break;
+        case "text": await expect(locator).toHaveText(value as string); break;
+        case "contains_text": await expect(locator).toContainText(value as string); break;
+        case "not_contains_text": await expect(locator).not.toContainText(value as string); break;
+        case "value": await expect(locator).toHaveValue(value as string); break;
+        case "record_keys": {
+          const keys = (step.value as string[]).map(key => interpolate(key, variables).replace(/\s+/g, " ").trim());
+          await checkRecordKeys(locator, interpolate(step.key!, variables), keys, step.comparison === "ordered");
+          break;
+        }
+        case "attribute": await expect(locator).toHaveAttribute(interpolate(step.key!, variables), value as string); break;
+        case "accessible_name": await expect(locator).toHaveAccessibleName(value as string); break;
+        default: throw new Error(`Unknown assertion ${step.check}`);
+      }
+      break;
+    }
+    default: throw new Error(`Unknown operation ${step.op}`);
+  }
+}
+
 export async function execute(page: Page, plan: CasePlan, declarations: Record<string, Declaration>, applicationURL?: string): Promise<void> {
   const variables = Object.fromEntries(Object.entries(plan.variables ?? {}).map(([key, item]) => {
     if (!item.unique) return [key, item.value];
@@ -52,48 +191,24 @@ export async function execute(page: Page, plan: CasePlan, declarations: Record<s
       : `${item.value} [${identity}]`;
     return [key, value];
   }));
-  for (const step of plan.steps) {
-    if (step.op === "goto") {
-      const path = interpolate(step.url!, variables);
-      await page.goto(applicationURL ? new URL(path, applicationURL).href : path);
-      continue;
-    }
-    if (step.op === "reload") {
-      await page.reload();
-      continue;
-    }
-    const target = step.target!;
-    const locator = locate(page, target, variables, declarations);
-    const value = typeof step.value === "string" ? interpolate(step.value, variables) : step.value;
-    switch (step.op) {
-      case "click": await locator.click(); break;
-      case "hover": await locator.hover(); break;
-      case "fill": await locator.fill(value as string); break;
-      case "press": await locator.press(value as string); break;
-      case "select_option": await locator.selectOption(value as string); break;
-      case "check": await locator.check(); break;
-      case "uncheck": await locator.uncheck(); break;
-      case "expect": {
-        const declaration = target.declaration ? declarations[target.declaration] : undefined;
-        const expectedName = declaration?.resolved_accessible_name ?? declaration?.default_accessible_name;
-        if (step.check === "visible" && expectedName !== undefined) {
-          await expect(locator).toHaveAccessibleName(declaredName(expectedName, variables, target.bindings));
-        }
-        switch (step.check) {
-          case "visible": await expect(locator).toBeVisible(); break;
-          case "hidden": await expect(locator).toBeHidden(); break;
-          case "count": await expect(locator).toHaveCount(value as number); break;
-          case "text": await expect(locator).toHaveText(value as string); break;
-          case "contains_text": await expect(locator).toContainText(value as string); break;
-          case "not_contains_text": await expect(locator).not.toContainText(value as string); break;
-          case "value": await expect(locator).toHaveValue(value as string); break;
-          case "attribute": await expect(locator).toHaveAttribute(interpolate(step.key!, variables), value as string); break;
-          case "accessible_name": await expect(locator).toHaveAccessibleName(value as string); break;
-          default: throw new Error(`Unknown assertion ${step.check}`);
-        }
-        break;
-      }
-      default: throw new Error(`Unknown operation ${step.op}`);
+  const annotations = test.info().annotations;
+  const diagnostic = { type: "arc-plan-step", description: "" };
+  annotations.push(diagnostic);
+  for (const [index, step] of plan.steps.entries()) {
+    const location = {
+      source: plan.source,
+      step: describeStep(step, index),
+      previous_step: index > 0 ? describeStep(plan.steps[index - 1], index - 1) : null,
+      page_path_before_step: pagePath(page),
+    };
+    // Record the active step before awaiting it so a test timeout can still report where it stopped.
+    diagnostic.description = JSON.stringify(location);
+    try {
+      await executeStep(page, step, variables, declarations, applicationURL);
+    } catch (error) {
+      diagnostic.description = JSON.stringify({ ...location, page_path_at_error: pagePath(page) });
+      throw error;
     }
   }
+  annotations.splice(annotations.indexOf(diagnostic), 1);
 }

@@ -7,6 +7,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from uuid import uuid4
 from unittest.mock import Mock, patch
 
 from infrastructure.react_agent.runner import run, request_with_retries
@@ -14,7 +15,7 @@ from openai import APITimeoutError
 import httpx
 from infrastructure.react_agent.requirements import compile_requirements
 from infrastructure.react_agent.acceptance import generate_tests
-from infrastructure.react_agent.verification import BrowserSuite, summarize
+from infrastructure.react_agent.verification import BrowserSuite, summarize, verification_feedback
 from infrastructure.react_agent.tools import Workspace
 from infrastructure.react_agent.provenance import fingerprint
 
@@ -340,6 +341,25 @@ class ReactAgentTests(unittest.TestCase):
         report["suites"][0]["specs"][0]["tests"][0]["results"][0]["error"]["message"] = "Expected visible"
         self.assertEqual(summarize(report, 1)["kind"], "ASSERTION_FAILURE")
 
+    def test_failed_browser_step_reaches_implementation_feedback(self):
+        location = {
+            "source": "requirements.yaml#/description",
+            "step": {"number": 4, "op": "expect", "check": "visible", "target": {"role": "heading", "name": "Details"}},
+            "previous_step": {"number": 3, "op": "reload"},
+            "page_path_before_step": "/records/1/edit",
+            "page_path_at_error": "/records/1/edit",
+        }
+        error = {"message": "Error: expect(locator).toBeVisible() failed", "stack": "plan-runtime.ts:160"}
+        attempt = {"status": "failed", "error": error, "annotations": [
+            {"type": "arc-plan-step", "description": json.dumps(location)},
+        ]}
+        raw = {"suites": [{"specs": [{"title": "R / Reopen record", "file": "acceptance.spec.ts", "ok": False,
+            "tests": [{"results": [attempt]}]}]}]}
+        report = summarize(raw, 1)
+        feedback = verification_feedback({"passed": False, "acceptance": report})
+        self.assertEqual(feedback["failed_cases"][0]["plan_failure"], location)
+        self.assertEqual(feedback["failed_cases"][0]["errors"], [error])
+
     def test_browser_suite_detects_changed_sources_and_maps_relative_report_paths(self):
         directory = self.root / "acceptance"
         model = Mock()
@@ -357,6 +377,84 @@ class ReactAgentTests(unittest.TestCase):
         self.assertEqual(result["requirements"]["REQ-1"]["status"], "PASSED")
         (directory / "REQ-1.spec.ts").write_text("changed")
         self.assertEqual(suite("http://localhost:3000", self.root / "results2", 5)["kind"], "TEST_SUITE_CHANGED")
+
+    def test_verify_feedback_preserves_every_failed_case_and_summarizes_other_cases(self):
+        failed = {"passed": False, "acceptance": {
+            "kind": "ASSERTION_FAILURE", "cases": [
+                {"status": "PASSED", "title": "Other flow"},
+                {"status": "FAILED", "title": "Sort rows", "requirement_ids": ["REQ-1"],
+                 "errors": [{"message": "Error: expect(locator).toHaveText() failed\n\nExpected string: Alpha\nReceived string: Beta",
+                             "location": {"file": "/workspace/suite/acceptance.spec.ts", "line": 12},
+                             "stack": "full evidence" * 1000}]},
+                {"status": "UNVERIFIED", "title": "Another flow"},
+                {"status": "FAILED", "title": "Another failure", "requirement_ids": ["REQ-2"],
+                 "errors": [{"message": "Other assertion evidence"}]},
+            ],
+            "requirements": {"REQ-1": {"status": "FAILED"}, "REQ-2": {"status": "FAILED"}}
+        }}
+        checker = Mock(side_effect=[failed, {"passed": True}])
+        model, report = self.run_agent([{"actions": [{"tool": "verify"}]}, {"actions": [{"tool": "finish"}]}],
+                                       checker=checker)
+        content = model.requests[1][-1]["content"]
+        feedback = json.loads(content)["observations"][0]["result"]
+        self.assertEqual(feedback["status"], "ASSERTION_FAILURE")
+        self.assertEqual(feedback["stage"], "acceptance")
+        self.assertEqual(feedback["first_failure"]["requirement_id"], "REQ-1")
+        self.assertEqual(feedback["first_failure"]["expected"], "Alpha")
+        self.assertEqual(feedback["first_failure"]["observed"], "Beta")
+        self.assertEqual(feedback["first_failure"]["location"]["line"], 12)
+        self.assertEqual(feedback["counts"], {"passed": 1, "failed": 2, "unverified": 1})
+        self.assertEqual(feedback["failed_cases"], [failed["acceptance"]["cases"][i] for i in (1, 3)])
+        self.assertNotIn("report_path", feedback)
+        saved = [json.loads(path.read_bytes())
+                 for path in (self.output / ".arc/verification").glob("feedback-*.json")]
+        self.assertIn(failed, saved)
+        self.assertNotIn("Other flow", content)
+        self.assertNotIn("Another flow", content)
+        self.assertIn("full evidence", (self.output / ".arc/react-trajectory.jsonl").read_text())
+        self.assertEqual(report["status"], "BUILD_AND_STARTUP_PASSED")
+
+    def failed_named_record_check(self, field="book"):
+        error = "locator.click: Timeout 10000ms exceeded.\nCall log:\n- waiting for " + field + " [" + str(uuid4()) + "]"
+        return {"passed": False, "build": True, "health": True, "page": True, "acceptance": {
+            "kind": "ASSERTION_FAILURE",
+            "cases": [{"file": "acceptance.spec.ts", "title": "REQ-1 / Open record", "status": "FAILED",
+                       "requirement_ids": ["REQ-1"], "errors": [{"message": error}]}],
+            "requirements": {"REQ-1": {"status": "FAILED"}},
+        }}
+
+    def test_repeated_same_verify_failure_on_unchanged_application_stops(self):
+        checker = Mock(side_effect=lambda *_: self.failed_named_record_check())
+        actions = [{"actions": [{"tool": "finish"}]}] * 7
+        model, report = self.run_agent(actions, max_steps=7, checker=checker)
+        self.assertEqual(checker.call_count, 3)
+        self.assertEqual(len(model.requests), 3)
+        self.assertEqual(report["status"], "VERIFICATION_STALLED")
+        self.assertFalse(report["behavior_verified"])
+        self.assertEqual(report["verification_stall"]["consecutive_checks"], 3)
+        self.assertEqual(report["checks"]["acceptance"]["requirements"]["REQ-1"]["status"], "FAILED")
+
+    def test_changed_file_or_changed_failure_resets_repeated_verify_guard(self):
+        verify = {"actions": [{"tool": "verify"}]}
+        edit = {"actions": [{"tool": "write", "path": "notes.txt", "content": "changed"}]}
+        passed = {"passed": True, "acceptance": {"kind": "ACCEPTANCE_PASSED",
+                                                "requirements": {"REQ-1": {"status": "PASSED"}}}}
+        checker = Mock(side_effect=[self.failed_named_record_check() for _ in range(4)]
+                                   + [self.failed_named_record_check("shelf"), passed])
+        _, report = self.run_agent([verify, verify, edit, verify, verify, verify, verify], max_steps=7, checker=checker)
+        self.assertEqual(checker.call_count, 6)
+        self.assertEqual(report["status"], "ACCEPTANCE_PASSED")
+
+    def test_feedback_keeps_locator_evidence_beyond_the_short_preview(self):
+        failed = self.failed_named_record_check()
+        case = failed["acceptance"]["cases"][0]
+        case["errors"][0]["message"] += "\n" + "\n".join(
+            [f"- locator resolution {index}" for index in range(6)] + ["- final locator timed out"])
+        model, _ = self.run_agent([{"actions": [{"tool": "verify"}]}, {"actions": [{"tool": "finish"}]}],
+                                  checker=Mock(side_effect=[failed, {"passed": True}]))
+        feedback = json.loads(model.requests[1][-1]["content"])["observations"][0]["result"]
+        self.assertEqual(feedback["failed_cases"], [case])
+        self.assertIn("final locator timed out", feedback["failed_cases"][0]["errors"][0]["message"])
 
     def test_startup_success_without_acceptance_keeps_requirements_unverified(self):
         _, report = self.run_agent([{"actions": [{"tool": "finish"}]}], checker=lambda *_: {"passed": True})

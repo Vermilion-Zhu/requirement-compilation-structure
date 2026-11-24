@@ -1,5 +1,6 @@
 """Execute a separately prepared Playwright suite and retain requirement-level evidence."""
 
+from collections import Counter
 from hashlib import sha256
 import json
 import os
@@ -9,6 +10,22 @@ import subprocess
 
 from infrastructure.utils.files import save_json
 from infrastructure.utils.processes import capture_process
+
+
+def plan_failure_details(attempts: list[dict]) -> dict | None:
+    for attempt in attempts:
+        if attempt.get("status") not in {"failed", "timedOut", "interrupted"}:
+            continue
+        for annotation in attempt.get("annotations", []):
+            if annotation.get("type") != "arc-plan-step":
+                continue
+            try:
+                details = json.loads(annotation.get("description", ""))
+            except (TypeError, ValueError):
+                continue
+            if isinstance(details, dict) and isinstance(details.get("step"), dict):
+                return details
+    return None
 
 
 def summarize(report: dict, returncode: int) -> dict:
@@ -21,14 +38,17 @@ def summarize(report: dict, returncode: int) -> dict:
             executed = bool(tests) and all(test.get("expectedStatus", "passed") == "passed" and
                 bool(test.get("results")) and all(result.get("status") == "passed" for result in test["results"])
                 for test in tests)
-            states = [result.get("status") for test in tests for result in test.get("results", [])]
+            attempts = [attempt for test in tests for attempt in test.get("results", [])]
+            states = [attempt.get("status") for attempt in attempts]
             status = "PASSED" if executed else "FAILED"
             if not states or all(state == "skipped" for state in states):
                 status = "UNVERIFIED"
-            cases.append({"title": spec.get("title"), "file": spec.get("file"), "status": status,
+            case = {"title": spec.get("title"), "file": spec.get("file"), "status": status,
                 "passed": spec.get("ok", False) and executed,
-                "errors": [result.get("error", {}) for test in spec.get("tests", [])
-                           for result in test.get("results", []) if result.get("error")]})
+                "errors": [attempt["error"] for attempt in attempts if attempt.get("error")]}
+            if location := plan_failure_details(attempts):
+                case["plan_failure"] = location
+            cases.append(case)
         for child in suite.get("suites", []):
             visit(child)
 
@@ -57,6 +77,111 @@ def summarize(report: dict, returncode: int) -> dict:
         kind = "CHECK_ENVIRONMENT_ERROR"
     return {"passed": passed, "kind": kind, "stats": stats, "cases": cases, "errors": errors,
             "runner_notes": runner_notes}
+
+
+def record_failure_details(headline: str) -> dict | None:
+    prefix = "Error: Record keys: "
+    if not headline.startswith(prefix):
+        return None
+    try:
+        details = json.loads(headline.removeprefix(prefix))
+    except ValueError:
+        return None
+    if (not isinstance(details, dict) or details.get("check") != "record_keys"
+            or not isinstance(details.get("column"), str)
+            or details.get("comparison") not in ("ordered", "members")
+            or not {"expected", "observed"} <= details.keys()):
+        return None
+    return details
+
+
+def verification_feedback(result: dict) -> dict:
+    """Summarize case inventory while keeping failure evidence available inline."""
+    feedback = {"passed": bool(result.get("passed"))}
+    acceptance = result.get("acceptance")
+    if not acceptance:
+        stage = result.get("stage") or ("build" if isinstance(result.get("build"), str) else "startup")
+        feedback.update(stage=stage, status=(
+            "BUILD_AND_STARTUP_PASSED" if feedback["passed"] else {
+                "build": "BUILD_FAILED", "startup": "STARTUP_FAILED", "budget": "CHECK_TIMEOUT",
+                "tool": "VERIFICATION_ERROR",
+            }.get(stage, "VERIFICATION_ERROR")))
+        if not feedback["passed"]:
+            feedback["diagnostics"] = result
+        return feedback
+
+    feedback.update(stage="acceptance", status=acceptance.get("kind", "ACCEPTANCE_RESULT"))
+    cases = acceptance.get("cases", [])
+    counts = Counter(case.get("status") for case in cases)
+    if cases:
+        feedback["counts"] = {status.lower(): counts[status] for status in ("PASSED", "FAILED", "UNVERIFIED")}
+    if feedback["passed"]:
+        return feedback
+
+    failures = [case for case in cases if case.get("status") == "FAILED"]
+    if feedback["status"] != "ASSERTION_FAILURE" or not failures:
+        # An infrastructure or unclassified failure may need fields outside the case list.
+        feedback["diagnostics"] = acceptance
+        return feedback
+
+    feedback["failed_cases"] = failures
+    for key in ("error", "errors", "runner_notes"):
+        if acceptance.get(key):
+            feedback[key] = acceptance[key]
+    failed_requirements = [rid for rid, item in acceptance.get("requirements", {}).items()
+                           if item.get("status") == "FAILED"]
+    if failed_requirements:
+        feedback["failed_requirements"] = failed_requirements
+
+    failure = failures[0]
+    first = {"case": failure.get("title"), "file": failure.get("file")}
+    ids = [rid for rid in failure.get("requirement_ids", []) if rid != "UNMAPPED"]
+    if len(ids) == 1:
+        first["requirement_id"] = ids[0]
+    errors = failure.get("errors", [])
+    if errors:
+        error = errors[0]
+        message = re.sub(r"\x1b\[[0-9;]*m", "", error.get("message", "")).strip()
+        headline = message.split("\n", 1)[0]
+        location = error.get("location") or {}
+        if location:
+            first["location"] = {key: location[key] for key in ("file", "line", "column") if key in location}
+        details = record_failure_details(headline)
+        if details is not None:
+            first["check"] = details["check"]
+            first["column"] = details["column"][:240]
+            first["comparison"] = details["comparison"]
+            for key in ("expected", "observed"):
+                value = details[key]
+                encoded = json.dumps(value, ensure_ascii=False)
+                first[key] = value if len(encoded) <= 1100 else encoded[:1100] + "…"
+            first["message"] = "Record identity or order comparison failed"
+        elif message:
+            first["check"] = headline[:350]
+            body, *log = re.split(r"\n\s*call log:\s*", message, maxsplit=1, flags=re.I)
+            first["message"] = body[:1400]
+            if log:
+                lines = [line.strip() for line in log[0].splitlines() if line.strip() and not line.lstrip().startswith("at ")]
+                if lines:
+                    first["call_log"] = [line[:350] for line in lines[:4]]
+            for label, key in (("Expected", "expected"), ("Received", "observed")):
+                match = re.search(r"^" + label + r"(?: [^:\n]+)?:[ \t]*(\S[^\n]*)", message, re.M)
+                if match:
+                    first[key] = match[1][:350]
+    feedback["first_failure"] = first
+    return feedback
+
+
+def verification_failure_key(feedback: dict) -> str | None:
+    """Ignore random test identities while distinguishing different failed checks."""
+    failed = feedback.get("first_failure")
+    if (feedback.get("passed") or feedback.get("status") != "ASSERTION_FAILURE"
+            or not failed or not failed.get("message")):
+        return None
+    details = json.dumps([feedback.get("counts"), failed], ensure_ascii=False, sort_keys=True)
+    details = re.sub(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b|\b[0-9a-f]{32}\b",
+                     "<test identity>", details, flags=re.I)
+    return re.sub(r"\b\d+\s*×\s*", "", details)
 
 
 class BrowserSuite:
@@ -140,6 +265,7 @@ class BrowserSuite:
                 matches = [item for item in self.manifest["cases"] if item["title"] == case["title"] and
                            (self.directory / item["file"]).resolve() == observed_file.resolve()]
                 requirement_ids = [item["requirement_id"] for item in matches] or ["UNMAPPED"]
+            case["requirement_ids"] = requirement_ids
             for rid in requirement_ids:
                 requirements.setdefault(rid, []).append(case["status"])
         if self.manifest:

@@ -11,7 +11,7 @@ import yaml
 
 from infrastructure.react_agent.requirements import compile_requirements, resolve_source
 from infrastructure.react_agent.test_plan import compile_plan, resolve_names, validate_plan
-from infrastructure.react_agent.verification import BrowserSuite
+from infrastructure.react_agent.verification import BrowserSuite, verification_feedback
 
 
 class BrowserPlans(unittest.TestCase):
@@ -37,6 +37,99 @@ description: 'Click Save to show "Saved"(role=status) with "Undo"(role=button). 
                 {"op": "click", "target": {"declaration": "UI-2"}},
                 {"op": "expect", "target": {"text": "Undone"}, "check": "visible"},
             ]}]}
+
+    def record_step(self):
+        return {"op": "expect", "check": "record_keys", "target": {"role": "region", "name": "Results"},
+                "key": "Reference", "comparison": "ordered", "value": ["Item A", "Item B"]}
+
+    def test_click_rejects_unused_value_that_can_conflict_with_exact_selector(self):
+        plan = self.plan()
+        step = plan["cases"][0]["steps"][1]
+        step["value"] = "An existing seed record"
+        with self.assertRaisesRegex(ValueError, "click target"):
+            validate_plan(self.raw, self.contracts, plan)
+        del step["value"]
+        validate_plan(self.raw, self.contracts, plan)
+
+    def test_click_cannot_look_up_a_random_name_before_supplying_it_to_the_page(self):
+        plan = self.template_plan("{shelf name}", {"shelf": {"value": "Shelf", "unique": True}},
+                                  bindings={"shelf name": "shelf"})
+        steps = plan["cases"][0]["steps"]
+        steps.insert(1, {"op": "click", "target": deepcopy(steps[-1]["target"])})
+        with self.assertRaisesRegex(ValueError, "before supplying it to the page"):
+            validate_plan(self.raw, self.contracts, plan)
+        steps[1] = {"op": "click", "target": {"role": "button", "name": "${shelf}"}}
+        with self.assertRaisesRegex(ValueError, "before supplying it to the page"):
+            validate_plan(self.raw, self.contracts, plan)
+        steps.insert(1, {"op": "fill", "target": {"role": "textbox", "name": "Name"}, "value": "${shelf}"})
+        validate_plan(self.raw, self.contracts, plan)
+
+    def test_record_keys_require_an_explicit_column_values_and_comparison(self):
+        plan = self.plan()
+        steps = plan["cases"][0]["steps"]
+        steps.append(self.record_step())
+        validate_plan(self.raw, self.contracts, plan)
+        for changes in ({"key": ""}, {"comparison": "contains"}, {"value": "Item A"},
+                        {"value": ["Item A", "Item A"]}, {"value": [""]}, {"op": "click"},
+                        {"target": {"text": "Results"}}, {"target": {"role": "heading", "name": "Results"}},
+                        {"target": {"role": "region"}}):
+            steps[-1] = {**self.record_step(), **changes}
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                validate_plan(self.raw, self.contracts, plan)
+
+    @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
+    def test_record_keys_reject_joined_fields_and_wrong_order_across_layouts(self):
+        def table(first, second):
+            return ("<table><thead><tr><th>Reference</th><th>Location</th></tr></thead>"
+                    f"<tbody><tr><td>{first}</td><td>North</td></tr>"
+                    f"<tr><td>{second}</td><td>South</td></tr></tbody></table>")
+
+        pages = {
+            "/native": table("Item A", "Item B"),
+            "/aria": ('<div role="table"><div role="row"><div role="columnheader">Reference</div></div>'
+                      '<div role="row"><div role="cell"><strong>Item A</strong> North</div></div>'
+                      '<div role="row"><div role="cell">Item B</div></div></div>'),
+            "/joined": table("<span>Item A</span><span>North</span>", "Item B"),
+            "/hidden": table("<span hidden>Item A</span>North", "Item B"),
+            "/reversed": table("Item B", "Item A"),
+            "/members": table("Item B", "Item A"),
+            "/duplicate": table("Item A", "Item A"),
+        }
+        cases = [{"requirement_id": "R", "source": "requirements.yaml#/description", "title": route,
+                  "steps": [{"op": "goto", "url": route},
+                            {**self.record_step(), "comparison": "members" if route == "/members" else "ordered"}]}
+                 for route in pages]
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(('<section aria-label="Results">' + pages.get(self.path, "") + '</section>').encode())
+
+            def log_message(self, *args):
+                pass
+
+        directory = self.root / "record-suite"
+        compile_plan(self.input, directory, {"cases": cases})
+        suite = BrowserSuite(directory, Path(os.environ["REACT_PLAYWRIGHT_CLI"]),
+                             channel=os.environ.get("REACT_BROWSER_CHANNEL"), max_failures=0)
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                result = suite(f"http://127.0.0.1:{server.server_port}", self.root / "record-results", 150)
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+        expected = {f"R / {p}": p in {"/native", "/aria", "/members"} for p in pages}
+        self.assertIn("cases", result, result)
+        self.assertEqual({item["title"]: item["passed"] for item in result["cases"]}, expected,
+                         {item["title"]: item["errors"] for item in result["cases"]
+                          if expected[item["title"]] != item["passed"]})
+        joined = next(item for item in result["cases"] if item["title"] == "R / /joined")
+        self.assertEqual(joined["requirement_ids"], ["R"])
+        self.assertIn("Item ANorth", joined["errors"][0]["message"])
 
     def test_code_and_manifest_share_the_same_case_objects(self):
         plan = self.plan()
@@ -319,6 +412,47 @@ description: 'Show "Saved"(role=status). This status has no accessible name.'
         ):
             with self.subTest(resolution=resolution), self.assertRaises(ValueError):
                 resolve_names(self.raw, self.contracts, {"UI-1": resolution})
+
+    @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
+    def test_failed_heading_after_reload_reports_the_editor_route(self):
+        plan = self.plan()
+        plan["cases"][0]["steps"] = [
+            {"op": "goto", "url": "/records/1"},
+            {"op": "click", "target": {"role": "button", "name": "Edit"}},
+            {"op": "reload"},
+            {"op": "expect", "check": "visible", "target": {"role": "heading", "name": "Details"}},
+        ]
+        directory = self.root / "suite"
+        compile_plan(self.input, directory, plan)
+        suite = BrowserSuite(directory, Path(os.environ["REACT_PLAYWRIGHT_CLI"]),
+                             channel=os.environ.get("REACT_BROWSER_CHANNEL"))
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = ('<h1>Details</h1><button onclick="location.href=\'/records/1/edit\'">Edit</button>'
+                        if self.path == "/records/1" else "<h1>Edit record</h1>")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(body.encode("utf-8"))
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                result = suite(f"http://127.0.0.1:{server.server_port}", self.root / "run", 60)
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+        self.assertEqual(result["kind"], "ASSERTION_FAILURE", result)
+        case = verification_feedback({"passed": False, "acceptance": result})["failed_cases"][0]
+        self.assertEqual(case["plan_failure"]["step"], {"number": 4, **plan["cases"][0]["steps"][-1]})
+        self.assertEqual(case["plan_failure"]["previous_step"], {"number": 3, "op": "reload"})
+        self.assertEqual(case["plan_failure"]["page_path_at_error"], "/records/1/edit")
+        self.assertIn("getByRole('heading'", case["errors"][0]["message"])
 
     @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
     def test_browser_backend_accepts_valid_markup_and_rejects_semantic_mutants(self):

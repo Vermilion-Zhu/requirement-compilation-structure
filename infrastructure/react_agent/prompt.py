@@ -13,6 +13,11 @@ Honor ui_declarations.container ownership. An action declared inside feedback be
 inside that feedback element, whose explicit label keeps its accessible name separate.
 Associate form labels with controls using explicit htmlFor/id pairs, keeping field
 names independent of their current values, including prefilled multiline inputs.
+For a text entry control with an explicitly specified name that is also a useful
+empty-field hint, keep its associated accessible label and use the same string
+as the native input or textarea placeholder in both creation and edit views.
+Honor explicitly different hint wording or absence; never substitute a
+placeholder for the label or the actual prefilled value.
 
 Keep a short progress note in each response. Inspect related files in batches, make
 related edits together, then check the result. You can continue editing before checking.

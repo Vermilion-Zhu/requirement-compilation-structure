@@ -123,16 +123,18 @@ class ReactSubmissionTests(unittest.TestCase):
             args = main.parse_args([str(self.input), "-o", str(self.output)])
         self.assertEqual(args.engine, "react")
 
-    def test_runnable_timeout_output_is_handed_to_platform_with_truthful_status(self):
+    def test_runnable_incomplete_output_is_handed_to_platform_with_truthful_status(self):
         self.output.mkdir()
         (self.output / "deploy.sh").touch()
         (self.output / "package.json").write_text("{}")
-        report = {"status": "TIME_LIMIT"}
-        with patch("infrastructure.react_agent.submission.compile_application", return_value=report):
-            with self.assertRaises(SystemExit) as result:
-                main.main([str(self.input), "-o", str(self.output), "--engine", "react"])
-        self.assertEqual(result.exception.code, 0)
-        self.assertEqual(report["status"], "TIME_LIMIT")
+        for status in ("TIME_LIMIT", "VERIFICATION_STALLED"):
+            report = {"status": status, "behavior_verified": False}
+            with self.subTest(status=status), patch(
+                    "infrastructure.react_agent.submission.compile_application", return_value=report):
+                with self.assertRaises(SystemExit) as result:
+                    main.main([str(self.input), "-o", str(self.output), "--engine", "react"])
+            self.assertEqual(result.exception.code, 0)
+            self.assertEqual(report, {"status": status, "behavior_verified": False})
 
     def test_runnable_output_is_preserved_after_compiler_error(self):
         self.output.mkdir()

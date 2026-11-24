@@ -19,9 +19,11 @@ from infrastructure.react_agent.prompt import INSTRUCTIONS
 from infrastructure.react_agent.provenance import fingerprint as framework_fingerprint
 from infrastructure.react_agent.requirements import compile_requirements
 from infrastructure.react_agent.tools import Workspace
+from infrastructure.react_agent.verification import verification_failure_key, verification_feedback
 from infrastructure.shared.models.text import TextModel, parse_json_object, reasoning_arguments
 from infrastructure.shared.project.initialize import initialize_project
 from infrastructure.utils.files import save_json
+from infrastructure.utils.presentation.model_io import model_display
 from infrastructure.utils.processes import capture_process, npm_command, start_process, stop_process
 
 
@@ -87,13 +89,16 @@ def startup_check(output: Path, timeout: float, *, acceptance=None) -> dict:
     bind = getattr(acceptance, "for_application", None)
     if callable(bind):
         acceptance = bind(output)
-    build = capture_process([*npm_command(), "run", "build"], cwd=output, timeout=min(timeout, 300),
-                            env={"OPENAI_API_KEY": "", "VISUAL_API_KEY": "", "DEEPSEEK_API_KEY": ""})
+    try:
+        build = capture_process([*npm_command(), "run", "build"], cwd=output, timeout=min(timeout, 300),
+                                env={"OPENAI_API_KEY": "", "VISUAL_API_KEY": "", "DEEPSEEK_API_KEY": ""})
+    except subprocess.TimeoutExpired as error:
+        return {"passed": False, "stage": "build", "error": str(error)}
     if build["returncode"]:
-        return {"passed": False, "build": build["output"]}
+        return {"passed": False, "stage": "build", "build": build["output"]}
     remaining = timeout - (monotonic() - started)
     if remaining <= 0:
-        return {"passed": False, "error": "Time budget exhausted after build"}
+        return {"passed": False, "stage": "budget", "error": "Time budget exhausted after build"}
     artifacts = output / ".arc" / "verification" / uuid4().hex[:12]
     artifacts.mkdir(parents=True)
     log = artifacts / "server.log"
@@ -111,23 +116,26 @@ def startup_check(output: Path, timeout: float, *, acceptance=None) -> dict:
                 match = re.search(r"Application listening at http://127\.0\.0\.1:(\d+)", content)
                 if match:
                     url = f"http://127.0.0.1:{match[1]}"
-                    with opener.open(url + "/api/health", timeout=min(2, max(.1, deadline-monotonic()))) as response:
-                        healthy = response.status == 200 and json.load(response).get("status") == "ok"
-                    with opener.open(url + "/", timeout=min(2, max(.1, deadline-monotonic()))) as response:
-                        page = response.status == 200 and b"<html" in response.read().lower()
+                    try:
+                        with opener.open(url + "/api/health", timeout=min(2, max(.1, deadline-monotonic()))) as response:
+                            healthy = response.status == 200 and json.load(response).get("status") == "ok"
+                        with opener.open(url + "/", timeout=min(2, max(.1, deadline-monotonic()))) as response:
+                            page = response.status == 200 and b"<html" in response.read().lower()
+                    except (OSError, ValueError) as error:
+                        return {"passed": False, "stage": "startup", "error": str(error)}
                     result = {"passed": healthy and page, "build": True, "health": healthy, "page": page}
                     if result["passed"] and acceptance:
                         result["acceptance"] = acceptance(url, artifacts, max(.1, timeout-(monotonic()-started)))
                         result["passed"] = result["acceptance"]["passed"]
                     return result
                 sleep(.1)
-            return {"passed": False, "error": log.read_text(encoding="utf-8", errors="replace")[-6000:]}
+            return {"passed": False, "stage": "startup", "error": log.read_text(encoding="utf-8", errors="replace")[-6000:]}
         finally:
             stop_process(process)
 
 
 def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_budget=None,
-        install=True, checker=None, acceptance=None, resume=False) -> dict:
+        install=True, checker=None, acceptance=None, resume=False, model_log=False) -> dict:
     """Build in one conversation. Every failure remains an observation or explicit status."""
     if (max_steps is not None and max_steps < 1) or (time_budget is not None and time_budget <= 0):
         raise ValueError("max_steps and time_budget must be positive")
@@ -142,6 +150,8 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
     step_limit = max_steps if max_steps is not None else initial_steps
     progress_revision = 0
     progress_passed = 0
+    last_failure = None
+    repeated_verifications = 0
     manifest = getattr(acceptance, "manifest", None)
     if isinstance(manifest, dict):
         fingerprint = "requirement_sha256" if manifest.get("requirement_sha256") else "source_sha256"
@@ -245,7 +255,8 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                 if preflight:
                     reply, usage = {"progress": "Controller checking resumed application", "actions": [{"tool": "verify"}]}, {}
                 else:
-                    reply, usage = model.generate(messages, remaining)
+                    with model_display(f"Implementation step {step}", detailed=model_log):
+                        reply, usage = model.generate(messages, remaining)
             except ValueError as error:
                 messages.append({"role": "user", "content": json.dumps({"format_error": str(error)})})
                 record({"step": step, "format_error": str(error)})
@@ -304,7 +315,8 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                                 visual.client = visual.client.with_options(timeout=min(allowance, 120), max_retries=0)
                                 return visual.analyze(image_path, max_attempts=1)
                             report["image_calls"] += 1
-                            result = request_with_retries(analyze, remaining, report.setdefault("transport_retries", []))
+                            with model_display(f"Visual analysis {image_path.name}", detailed=model_log):
+                                result = request_with_retries(analyze, remaining, report.setdefault("transport_retries", []))
                             image_cache[image_key] = result
                     else:
                         result = workspace.execute(action, timeout=remaining)
@@ -315,7 +327,34 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                 if report["status"] != "RUNNING":
                     break
             record({"step": step, "observations": observations})
-            messages.append({"role": "user", "content": json.dumps({"observations": observations,
+            model_observations = []
+            for observation in observations:
+                if observation["tool"] in {"verify", "finish"}:
+                    result = observation["result"]
+                    path = arc / "verification" / f"feedback-{uuid4().hex[:12]}.json"
+                    save_json(path, result)
+                    projection = result if "passed" in result else {**result, "passed": False, "stage": "tool"}
+                    feedback = verification_feedback(projection)
+                    observation = {**observation, "result": feedback}
+                    failure = verification_failure_key(feedback)
+                    if failure is not None and all(result.get(key) is True for key in ("build", "health", "page")):
+                        current_failure = (workspace.revision, failure)
+                        repeated_verifications = repeated_verifications + 1 if current_failure == last_failure else 1
+                        last_failure = current_failure
+                        if repeated_verifications >= 3:
+                            report.update(status="VERIFICATION_STALLED",
+                                verification_stall={"consecutive_checks": repeated_verifications,
+                                                    "workspace_revision": workspace.revision,
+                                                    "feedback": {**feedback, "report_path": path.relative_to(output).as_posix()}})
+                            record({"step": step, "verification_stall": report["verification_stall"]})
+                            print("[REACT] Stopping after three identical acceptance failures on an unchanged application.", flush=True)
+                    else:
+                        last_failure, repeated_verifications = None, 0
+                elif observation["tool"] == "run":
+                    # A command can modify application files outside the tracked write tools.
+                    last_failure, repeated_verifications = None, 0
+                model_observations.append(observation)
+            messages.append({"role": "user", "content": json.dumps({"observations": model_observations,
                 "remaining_steps": step_limit-step, "remaining_seconds": round(max(0, deadline-monotonic())) if math.isfinite(deadline) else None},
                 ensure_ascii=False)})
             save_json(arc / "react-report.json", report)
@@ -350,6 +389,7 @@ def main():
     parser.add_argument("--acceptance-dir", type=Path)
     parser.add_argument("--playwright-cli", type=Path)
     parser.add_argument("--browser-channel")
+    parser.add_argument("--model-log", action="store_true", help="Show detailed model input/output previews")
     args = parser.parse_args()
     acceptance = None
     if args.acceptance_dir:
@@ -360,7 +400,8 @@ def main():
             parser.error("Acceptance sources must be outside the application")
         acceptance = BrowserSuite(args.acceptance_dir, args.playwright_cli, channel=args.browser_channel)
     report = run(args.requirements, args.output_dir, max_steps=args.max_steps,
-                 time_budget=args.time_budget, install=not args.skip_install, acceptance=acceptance, resume=args.resume)
+                 time_budget=args.time_budget, install=not args.skip_install, acceptance=acceptance, resume=args.resume,
+                 model_log=args.model_log)
     print(json.dumps(report, ensure_ascii=False, indent=2))
     raise SystemExit(0 if report["status"] in {"BUILD_AND_STARTUP_PASSED", "ACCEPTANCE_PASSED"} else 1)
 
