@@ -51,6 +51,122 @@ description: 'Click Save to show "Saved"(role=status) with "Undo"(role=button). 
         del step["value"]
         validate_plan(self.raw, self.contracts, plan)
 
+    def test_actions_in_an_explicit_feedback_list_share_scope(self):
+        (self.input / "requirements.yaml").write_text(yaml.safe_dump({"id": "R", "description":
+            'Show "Saved"(role=status) with "Undo"(role=button) and "Dismiss"(role=button). '
+            'After reload show "Continue"(role=button).'}), encoding="utf-8")
+        raw, contracts = compile_requirements(self.input)
+        declarations = {item["label"]: item for item in contracts["ui_declarations"]}
+        self.assertEqual(declarations["Dismiss"]["container"], declarations["Saved"]["id"])
+        self.assertNotIn("container", declarations["Continue"])
+        plan = self.plan()
+        steps = plan["cases"][0]["steps"]
+        steps[1]["target"] = {"role": "button", "name": "Dismiss"}
+        steps[:] = [*steps[:2], {"op": "expect", "check": "hidden", "target": {"declaration": "UI-1"}}]
+        [case] = validate_plan(raw, contracts, plan)
+        self.assertEqual(case["steps"][1]["target"], {"declaration": declarations["Dismiss"]["id"]})
+        steps[1]["target"]["within"] = {"role": "region", "name": "Sidebar"}
+        with self.assertRaisesRegex(ValueError, "declared container"):
+            validate_plan(raw, contracts, plan)
+
+    def test_only_explicit_role_alternatives_are_available_to_declaration_targets(self):
+        (self.input / "requirements.yaml").write_text(yaml.safe_dump({"id": "R", "description":
+            'Click the "{destination}"(role=button) parent action, for which an equivalent link is also permitted. '
+            'The "Cancel"(role=button) exits.'}), encoding="utf-8")
+        _, contracts = compile_requirements(self.input)
+        declarations = {item["label"]: item for item in contracts["ui_declarations"]}
+        self.assertEqual(declarations["{destination}"]["role_alternatives"], ["link"])
+        self.assertNotIn("role_alternatives", declarations["Cancel"])
+
+    def test_exact_text_locator_cannot_assert_unrelated_content(self):
+        plan = self.plan()
+        step = {"op": "expect", "check": "contains_text", "target": {"text": "Book trip"}, "value": "AA17"}
+        plan["cases"][0]["steps"].append(step)
+        with self.assertRaisesRegex(ValueError, "exact text locator"):
+            validate_plan(self.raw, self.contracts, plan)
+        step["target"] = {"role": "region", "name": "Booking summary"}
+        validate_plan(self.raw, self.contracts, plan)
+        step.update(target={"text": "Book trip"}, value="trip")
+        validate_plan(self.raw, self.contracts, plan)
+
+    def test_order_checks_require_a_scope_and_distinct_record_targets(self):
+        plan = self.plan()
+        step = {"op": "expect", "check": "relative_order", "target": {"role": "region", "name": "Results"},
+                "items": [{"text": "Recent entry"}, {"text": "Highest score entry"}]}
+        plan["cases"][0]["steps"].append(step)
+        validate_plan(self.raw, self.contracts, plan)
+        step["items"][1] = step["items"][0]
+        with self.assertRaisesRegex(ValueError, "distinct"):
+            validate_plan(self.raw, self.contracts, plan)
+        step.update(check="numeric_order", items={"role": "region", "name": "Current price"},
+                    comparison="nondecreasing")
+        validate_plan(self.raw, self.contracts, plan)
+        step["comparison"] = "ascending-ish"
+        with self.assertRaisesRegex(ValueError, "nondecreasing"):
+            validate_plan(self.raw, self.contracts, plan)
+
+    @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
+    def test_scoped_order_and_role_alternatives_in_the_browser(self):
+        description = ('Show "Saved"(role=status) with "Undo"(role=button) and "Dismiss"(role=button). '
+                       'Click "{destination}"(role=button) for which an equivalent link is also permitted.')
+        (self.input / "requirements.yaml").write_text(yaml.safe_dump({"id": "R", "description": description}), encoding="utf-8")
+        scope = {"role": "region", "name": "Results"}
+        order = {"op": "expect", "check": "relative_order", "target": scope,
+                 "items": [{"text": "Short answer"}, {"text": "Detailed answer"}]}
+        amounts = {"op": "expect", "check": "numeric_order", "target": scope,
+                   "items": {"role": "region", "name": "Current price"}, "comparison": "nondecreasing"}
+        link = {"op": "expect", "check": "count", "value": 1, "target": {"declaration": "UI-4", "within": scope}}
+        dismiss = {"op": "expect", "check": "count", "value": 1, "target": {"role": "button", "name": "Dismiss"}}
+        first = "<article><em>Short answer</em><p>Author A</p></article>"
+        second = "<article><em>Detailed answer</em><p>Author B</p></article>"
+        anchor = '<a href="/shelf">Example</a>'
+        button = "<button>Example</button>"
+        price = '<section aria-label="Current price">{}</section>'
+        status = '<div role="status" aria-label="Saved"><button>Undo</button>{}</div>'
+        samples = {
+            "/ordered": (first + second + "<span hidden>Short answer</span>", order, True),
+            "/reversed": (second + first, order, False),
+            "/ties": ("".join(price.format(value) for value in ("USD 2.00", "$2.00", "$10.00")), amounts, True),
+            "/strings": ("".join(price.format(value) for value in ("10.00", "2.00")), amounts, False),
+            "/link": (anchor, link, True),
+            "/button": (button, link, True),
+            "/both": (anchor + button, link, False),
+            "/inside": (status.format("<button>Dismiss</button>"), dismiss, True),
+            "/outside": (status.format("") + "<button>Dismiss</button>", dismiss, False),
+        }
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                body = samples.get(self.path, ("", None, False))[0]
+                self.wfile.write(('<main><span>Detailed answer</span><button>Example</button>'
+                                  '<section aria-label="Results">' + body + '</section></main>').encode())
+
+            def log_message(self, *args):
+                pass
+
+        plan = {"cases": [{"requirement_id": "R", "title": route, "source": "requirements.yaml#/description",
+                           "variables": {"destination": {"value": "Example"}},
+                           "steps": [{"op": "goto", "url": route}, assertion]}
+                          for route, (_, assertion, _) in samples.items()]}
+        directory = self.root / "scope-and-order"
+        compile_plan(self.input, directory, plan)
+        suite = BrowserSuite(directory, Path(os.environ["REACT_PLAYWRIGHT_CLI"]),
+                             channel=os.environ.get("REACT_BROWSER_CHANNEL"), max_failures=0)
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                result = suite(f"http://127.0.0.1:{server.server_port}", self.root / "scope-and-order-results", 120)
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+        self.assertIn("cases", result, result)
+        self.assertEqual({case["title"]: case["passed"] for case in result["cases"]},
+                         {f"R / {route}": passed for route, (_, _, passed) in samples.items()}, result)
+
     def test_click_cannot_look_up_a_random_name_before_supplying_it_to_the_page(self):
         plan = self.template_plan("{shelf name}", {"shelf": {"value": "Shelf", "unique": True}},
                                   bindings={"shelf name": "shelf"})

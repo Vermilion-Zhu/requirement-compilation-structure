@@ -11,6 +11,10 @@ Apply website_defaults where the original contract is unspecified. Test feedback
 roles and accessible names separately from their visible text and child actions.
 Honor ui_declarations.container ownership. An action declared inside feedback belongs
 inside that feedback element, whose explicit label keeps its accessible name separate.
+Use one actionable control within the original scope when roles are explicitly
+interchangeable. Give each record its own visible identity and controls. Apply sort
+requirements to the visible record or amount order within the specified collection.
+Match removal to the requested collection and preserve access through other required views.
 Associate form labels with controls using explicit htmlFor/id pairs, keeping field
 names independent of their current values, including prefilled multiline inputs.
 For a text entry control with an explicitly specified name that is also a useful

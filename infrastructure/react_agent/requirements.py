@@ -11,7 +11,10 @@ from infrastructure.stages.requirements.input_materials import collect_materials
 from infrastructure.stages.requirements.tree import RequirementTree
 
 
-DECLARED_ROLE = re.compile(r'["“`]([^"”`\n]+)["”`]\s*\(\s*role\s*=\s*([\w-]+)\s*\)', re.I)
+DECLARED_ROLE = re.compile(r'["“`]([^"”`\n]+)["”`]\s*(?:\(\s*role\s*=\s*([\w-]+)\s*\)|(region)\b)', re.I)
+EQUIVALENT_ROLE = re.compile(r"(?:\s+parent action)?\s*,?\s*(?:for which an equivalent (link|button) is also permitted"
+                             r"|or (?:its|the) allowed equivalent (link|button))\b", re.I)
+CONTAINER_ROLES = {"status", "alert", "dialog", "form", "navigation", "menu", "region", "group", "list", "listitem", "row"}
 
 
 def resolve_source(root: dict, source: str):
@@ -35,8 +38,8 @@ def resolve_source(root: dict, source: str):
 def ui_declarations(contracts: list[dict]) -> list[dict]:
     """Index literal quoted role annotations; retain evidence for other prose to resolve."""
     declarations = []
-    seen = set()
     identities = {}
+    edges = {}
 
     def strings(value, pointer):
         if isinstance(value, str):
@@ -56,29 +59,59 @@ def ui_declarations(contracts: list[dict]) -> list[dict]:
             escaped = str(key).replace("~", "~0").replace("/", "~1")
             for text, pointer in strings(value, contract["source"] + "/" + escaped):
                 previous = None
+                group = None
                 for match in DECLARED_ROLE.finditer(text):
-                    label, role = match.group(1), match.group(2).lower()
+                    role = (match.group(2) or match.group(3)).lower()
+                    label = match.group(1)
+                    if match.group(3):
+                        label = re.sub(r"<([A-Za-z][\w .-]*)>", r"{\1}", label)
                     identity = (contract["id"], role, label)
-                    if identity in seen:
-                        previous = (match, identities[identity])
-                        continue
-                    seen.add(identity)
-                    declaration = {"id": f"UI-{len(declarations)+1}", "requirement_id": contract["id"],
-                                   "source": pointer, "evidence": match.group(0), "role": role,
-                                   "label": label, "template": bool(re.search(r"\{[^{}]+\}", label))}
-                    if role in {"status", "alert"}:
-                        declaration["default_accessible_name"] = label
-                        declaration["default_source"] = "website_defaults.feedback_names"
+                    declaration = identities.get(identity)
+                    if declaration is None:
+                        declaration = {"id": f"UI-{len(declarations)+1}", "requirement_id": contract["id"],
+                                       "source": pointer, "evidence": match.group(0), "role": role,
+                                       "label": label, "template": bool(re.search(r"\{[^{}]+\}", label))}
+                        if role in {"status", "alert"}:
+                            declaration["default_accessible_name"] = label
+                            declaration["default_source"] = "website_defaults.feedback_names"
+                        declarations.append(declaration)
+                        identities[identity] = declaration
+                    if role in {"button", "link"} and (equivalent := EQUIVALENT_ROLE.match(text, match.end())):
+                        alternative = (equivalent.group(1) or equivalent.group(2)).lower()
+                        if alternative != role:
+                            declaration["role_alternatives"] = [alternative]
+                            declaration["role_alternative_source"] = pointer
+                            declaration["role_alternative_evidence"] = text[match.start():equivalent.end()]
                     if previous:
                         previous_match, parent = previous
                         connector = text[previous_match.end():match.start()]
-                        if (parent["role"] in {"status", "alert", "dialog", "form", "navigation", "menu", "region"}
-                                and re.fullmatch(r"\s+(?:with|containing)\s+", connector, re.I)):
-                            declaration["container"] = parent["id"]
-                            declaration["container_evidence"] = text[previous_match.start():match.end()]
-                    declarations.append(declaration)
-                    identities[identity] = declaration
+                        within = (re.fullmatch(r",\s*", connector) and
+                                  re.search(r"(?:^|[.!?]\s+)\s*(?:within|inside)\s+$",
+                                            text[:previous_match.start()], re.I))
+                        if parent["role"] in CONTAINER_ROLES and (
+                                re.fullmatch(r"\s+(?:with|containing)\s+", connector, re.I) or within):
+                            group = (previous_match, parent, role) if not within else None
+                            edges.setdefault(declaration["id"], {})[parent["id"]] = {
+                                "container_evidence": text[previous_match.start():match.end()],
+                                "container_source": pointer}
+                        elif group and group[2] == role and re.fullmatch(r"(?:\s*,\s*(?:and\s+)?|\s+and\s+)",
+                                                                          connector, re.I):
+                            anchor, group_parent, _ = group
+                            edges.setdefault(declaration["id"], {})[group_parent["id"]] = {
+                                "container_evidence": text[anchor.start():match.end()], "container_source": pointer}
+                        else:
+                            group = None
                     previous = (match, declaration)
+    parents = {child: next(iter(candidates)) for child, candidates in edges.items() if len(candidates) == 1}
+    for declaration in declarations:
+        child = declaration["id"]
+        parent = parents.get(child)
+        cursor, seen = parent, {child}
+        while cursor is not None and cursor not in seen:
+            seen.add(cursor)
+            cursor = parents.get(cursor)
+        if parent is not None and cursor is None:
+            declaration.update(container=parent, **edges[child][parent])
     return declarations
 
 

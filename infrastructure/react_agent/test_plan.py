@@ -13,7 +13,8 @@ from infrastructure.utils.files import save_json, save_text
 
 
 ACTIONS = {"click", "hover", "fill", "press", "select_option", "check", "uncheck", "expect", "goto", "reload"}
-ASSERTIONS = {"visible", "hidden", "count", "text", "contains_text", "not_contains_text", "value", "attribute", "accessible_name", "record_keys"}
+ASSERTIONS = {"visible", "hidden", "count", "text", "contains_text", "not_contains_text", "value", "attribute",
+              "accessible_name", "record_keys", "relative_order", "numeric_order"}
 VARIABLE = re.compile(r"\$\{([\w.]+)\}")
 DECLARATION_SLOT = re.compile(r"\{([^{}]+)\}")
 
@@ -48,6 +49,10 @@ Targets can have within with another target. Role/name matching is exact.
 Scope submit actions to the original named form or dialog. Check uniqueness within the
 scope required by the original clause.
 Prefer compiled UI declarations, which enforce declared ownership and default accessible names.
+Use declared targets for explicitly permitted button/link alternatives; the runtime
+considers either within the same scope. Keep each record action scoped to its own
+row/item and each notification action under the original named feedback. For a
+removal, assert absence in the specified collection. Check unrelated views separately.
 Declaration targets omit name. If a declaration already supplies container, omit within
 and let the backend apply that ownership. Use within for originally unspecified ownership.
 Declaration templates such as {title} use the case variable named title.
@@ -84,6 +89,13 @@ per form state in the batch, independently of the accessible name and prefilled 
 visible checks visibility. Assert required visible messages separately using text or
 contains_text. A region's accessible name identifies it; numeric status counters and
 other dynamic content need assertions derived from their original expected values.
+An exact text target's own text cannot contain an unrelated identity. Check the title
+and the independent identity separately or check the original containing region.
+For relative order of named records, use check="relative_order", target set to their
+containing region or list, and items set to the distinct semantic targets in expected
+order. Do not concatenate record texts. For numeric sorting use check="numeric_order"
+with the result scope as target, the individual amount selector as items, and
+comparison="nondecreasing" or "nonincreasing". Equal values may appear in either order.
 
 Produce structured plans only. JavaScript, mock state and implementation-specific routes
 are outside this test language. Use semantic UI actions and original evidence. Named
@@ -130,8 +142,15 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
     scenario_sources = contracts["scenario_sources"]
     declarations = resolve_names(raw, contracts, plan.get("name_resolutions", {}))
     seen = set()
+    literals = {}
+    for declaration in declarations.values():
+        label = declaration.get("resolved_accessible_name", declaration.get("default_accessible_name", declaration["label"]))
+        if not DECLARATION_SLOT.search(label):
+            for role in [declaration["role"], *declaration.get("role_alternatives", [])]:
+                key = (declaration["requirement_id"], role, label)
+                literals.setdefault(key, []).append(declaration)
 
-    def target(value, variables, used):
+    def target(value, variables, used, rid):
         if not isinstance(value, dict):
             raise ValueError("A UI action needs a target")
         if set(value) - {"role", "name", "text", "declaration", "within", "bindings"}:
@@ -141,6 +160,22 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
             raise ValueError("A target needs exactly one role, text or declaration selector")
         if "bindings" in value and "declaration" not in value:
             raise ValueError("Template bindings require a declaration target")
+        role, label = value.get("role"), value.get("name")
+        if isinstance(role, str) and isinstance(label, str):
+            candidates = literals.get((rid, role, label), [])
+            if len(candidates) == 1:
+                declared = candidates[0]
+                scope = value.get("within")
+                if "container" in declared and "within" in value:
+                    parent = declarations[declared["container"]]
+                    parent_name = parent.get("resolved_accessible_name",
+                                             parent.get("default_accessible_name", parent["label"]))
+                    if not isinstance(scope, dict) or (scope.get("declaration") != parent["id"]
+                            and (scope.get("role"), scope.get("name")) != (parent["role"], parent_name)):
+                        raise ValueError("Target scope disagrees with the declared container")
+                if ("container" in declared or declared.get("role_alternatives")) and "within" not in value:
+                    value["declaration"] = declared["id"]
+                    del value["role"], value["name"]
         references = set()
         if "declaration" in value:
             uid = value["declaration"]
@@ -184,7 +219,7 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
         for field in ("name", "text"):
             references.update(VARIABLE.findall(value.get(field, "")))
         if "within" in value:
-            references.update(target(value["within"], variables, used))
+            references.update(target(value["within"], variables, used, rid))
         return references
 
     for case in cases:
@@ -243,8 +278,11 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                 selector["within"] = scope
             record_check = step["op"] == "expect" and step.get("check") == "record_keys"
             fields = {"op", "target", "url", "value", "key", "check"}
-            if record_check:
+            order_check = step["op"] == "expect" and step.get("check") in ("relative_order", "numeric_order")
+            if record_check or (order_check and step["check"] == "numeric_order"):
                 fields.add("comparison")
+            if order_check:
+                fields.add("items")
             if set(step) - fields:
                 raise ValueError("Unknown browser-step options")
             if step["op"] == "goto":
@@ -253,7 +291,7 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                     raise ValueError("Test navigation must use a same-origin path")
                 supplied_variables.update(VARIABLE.findall(url))
             elif step["op"] != "reload":
-                references = target(step.get("target"), variables, used)
+                references = target(step.get("target"), variables, used, case["requirement_id"])
                 if step["op"] == "click":
                     if "value" in step:
                         raise ValueError("Put the element name in the click target; click does not accept value")
@@ -289,8 +327,34 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                         raise ValueError("Record keys need a list of nonempty identity strings")
                     if len({" ".join(item.split()) for item in value}) != len(value):
                         raise ValueError("Record keys need distinct expected identities")
+                elif order_check:
+                    scope = step["target"]
+                    scope_declaration = declarations.get(scope.get("declaration"))
+                    scope_role = scope_declaration["role"] if scope_declaration else scope.get("role")
+                    if scope_role not in {"region", "list", "group", "feed", "table", "grid", "treegrid"}:
+                        raise ValueError("Order checks need a semantic collection scope")
+                    if "value" in step or "key" in step:
+                        raise ValueError("Order checks use item targets, without a separate key or value")
+                    items = step.get("items")
+                    if check == "relative_order":
+                        if not isinstance(items, list) or not 2 <= len(items) <= 20:
+                            raise ValueError("Relative order needs between two and twenty record targets")
+                    else:
+                        if step.get("comparison") not in ("nondecreasing", "nonincreasing"):
+                            raise ValueError("Numeric order needs a nondecreasing or nonincreasing comparison")
+                        items = [items]
+                    for item in items:
+                        target(item, variables, used, case["requirement_id"])
+                    if len({json.dumps(item, sort_keys=True) for item in items}) != len(items):
+                        raise ValueError("Relative order needs distinct record targets")
                 elif check not in {"visible", "hidden", "count"} and not isinstance(value, str):
                     raise ValueError("This assertion needs a string value")
+                if check == "contains_text" and (exact := step["target"].get("text")):
+                    if not VARIABLE.search(exact) and not VARIABLE.search(value):
+                        normalize = lambda text: " ".join(re.sub(r"[\u200b\u00ad]", "", text).split())
+                        if normalize(value) not in normalize(exact):
+                            raise ValueError(f"{scenario_id}, step {index}: the exact text locator {exact!r} cannot "
+                                             f"contain {value!r}. Check the identity in a separate target or its container.")
                 if check == "attribute" and (not isinstance(step.get("key"), str) or not step["key"]):
                     raise ValueError("Attribute assertions need a key")
             missing = set(VARIABLE.findall(json.dumps(step, ensure_ascii=False))) - variables.keys()

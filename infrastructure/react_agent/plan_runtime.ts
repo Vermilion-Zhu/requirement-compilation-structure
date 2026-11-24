@@ -4,9 +4,10 @@ import { randomUUID } from "node:crypto";
 type Target = { role?: string; name?: string; text?: string; declaration?: string; within?: Target;
   bindings?: Record<string, string> };
 type Step = { op: string; target?: Target; value?: string | number | string[]; key?: string; url?: string;
-  check?: string; comparison?: "members" | "ordered" };
+  check?: string; items?: Target | Target[];
+  comparison?: "members" | "ordered" | "nondecreasing" | "nonincreasing" };
 type Declaration = { id: string; role: string; label: string; container?: string;
-  default_accessible_name?: string; resolved_accessible_name?: string };
+  default_accessible_name?: string; resolved_accessible_name?: string; role_alternatives?: string[] };
 export type CasePlan = { requirement_id: string; title: string; source: string;
   variables?: Record<string, { value: string; unique?: boolean }>; steps: Step[]; ui_checks?: string[] };
 
@@ -29,19 +30,28 @@ function declaredName(value: string, variables: Record<string, string>, bindings
 }
 
 function locate(scope: Page | Locator, target: Target, variables: Record<string, string>,
-  declarations: Record<string, Declaration>): Locator {
+  declarations: Record<string, Declaration>, collection?: Target): Locator {
   const declaration = target.declaration ? declarations[target.declaration] : undefined;
   let parent = scope;
-  if (target.within) parent = locate(scope, target.within, variables, declarations);
-  else if (declaration?.container) parent = locate(scope,
-    { declaration: declaration.container, bindings: target.bindings }, variables, declarations);
+  if (target.within) parent = locate(scope, target.within, variables, declarations, collection);
+  else if (declaration?.container && declaration.container !== collection?.declaration) {
+    const owner = declarations[declaration.container];
+    const ownerName = owner.resolved_accessible_name ?? owner.default_accessible_name ?? owner.label;
+    if (!collection?.name || owner.role !== collection.role
+        || declaredName(ownerName, variables, target.bindings) !== interpolate(collection.name, variables)) {
+      parent = locate(scope, { declaration: declaration.container, bindings: target.bindings },
+        variables, declarations, collection);
+    }
+  }
   if (target.text) return parent.getByText(interpolate(target.text, variables), { exact: true });
   const role = declaration?.role ?? target.role;
   if (!role) throw new Error("A target needs a declared role or text");
   const name = target.name !== undefined ? interpolate(target.name, variables) : declaration
     ? declaredName(declaration.resolved_accessible_name ?? declaration.default_accessible_name ?? declaration.label,
         variables, target.bindings) : undefined;
-  return parent.getByRole(role as Parameters<Page["getByRole"]>[0], { name, exact: true });
+  const byRole = (candidate: string) =>
+    parent.getByRole(candidate as Parameters<Page["getByRole"]>[0], { name, exact: true });
+  return (declaration?.role_alternatives ?? []).reduce((current, alternate) => current.or(byRole(alternate)), byRole(role));
 }
 
 function escapeRegExp(text: string): string {
@@ -120,6 +130,46 @@ async function checkRecordKeys(scope: Locator, column: string, expected: string[
   }
 }
 
+async function checkRelativeOrder(items: Locator[]): Promise<void> {
+  const expected = { matches: items.map(() => 1), outOfOrder: [] };
+  await expect.poll(async () => {
+    const groups = await Promise.all(items.map(item => item.elementHandles()));
+    const matches = groups.map(group => group.length);
+    const outOfOrder: number[] = [];
+    try {
+      if (matches.every(count => count === 1)) {
+        for (let index = 1; index < groups.length; index++) {
+          const follows = await groups[index - 1][0].evaluate((previous, next) => {
+            const position = previous.compareDocumentPosition(next);
+            return (position & Node.DOCUMENT_POSITION_DISCONNECTED) === 0
+              && (position & Node.DOCUMENT_POSITION_FOLLOWING) !== 0
+              && !previous.contains(next);
+          }, groups[index][0]);
+          if (!follows) outOfOrder.push(index + 1);
+        }
+      }
+      return { matches, outOfOrder };
+    } finally {
+      await Promise.all(groups.flat().map(handle => handle.dispose()));
+    }
+  }, { message: "Expected one visible element per record, in the requested relative order" }).toEqual(expected);
+}
+
+async function checkNumericOrder(items: Locator, ascending: boolean): Promise<void> {
+  const amount = /^(?:(?:[A-Z]{3}|[$€£¥￥])\s*)?([+\-−]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?:\s*(?:[A-Z]{3}|[$€£¥￥]))?$/;
+  await expect.poll(async () => {
+    const text = await items.allInnerTexts();
+    const numbers = text.map(value => {
+      const match = value.trim().match(amount);
+      return match ? Number(match[1].replaceAll(",", "").replace("−", "-")) : NaN;
+    });
+    const ordered = numbers.every((value, index) => Number.isFinite(value) &&
+      (index === 0 || (ascending ? numbers[index - 1] <= value : numbers[index - 1] >= value)));
+    return { enoughAmounts: numbers.length >= 2, ordered, amounts: text };
+  }, { message: "Expected visible, individually readable amounts in numeric order" })
+    .toMatchObject({ enoughAmounts: true, ordered: true });
+}
+
 function pagePath(page: Page): string {
   const url = new URL(page.url());
   const hashRoute = url.hash.startsWith("#/") ? url.hash.split("?")[0] : "";
@@ -127,8 +177,8 @@ function pagePath(page: Page): string {
 }
 
 function describeStep(step: Step, index: number) {
-  const { op, target, check, key } = step;
-  return { number: index + 1, op, target, check, key };
+  const { op, target, check, key, items, comparison } = step;
+  return { number: index + 1, op, target, check, key, items, comparison };
 }
 
 async function executeStep(page: Page, step: Step, variables: Record<string, string>,
@@ -170,6 +220,15 @@ async function executeStep(page: Page, step: Step, variables: Record<string, str
         case "record_keys": {
           const keys = (step.value as string[]).map(key => interpolate(key, variables).replace(/\s+/g, " ").trim());
           await checkRecordKeys(locator, interpolate(step.key!, variables), keys, step.comparison === "ordered");
+          break;
+        }
+        case "relative_order":
+        case "numeric_order": {
+          await expect(locator).toHaveCount(1);
+          const itemLocator = (item: Target) => locate(locator, item, variables, declarations, target)
+            .filter({ visible: true });
+          if (step.check === "relative_order") await checkRelativeOrder((step.items as Target[]).map(itemLocator));
+          else await checkNumericOrder(itemLocator(step.items as Target), step.comparison === "nondecreasing");
           break;
         }
         case "attribute": await expect(locator).toHaveAttribute(interpolate(step.key!, variables), value as string); break;
