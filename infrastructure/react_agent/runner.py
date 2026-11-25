@@ -80,7 +80,7 @@ class ConversationModel(TextModel):
         return parse_json_object(response.choices[0].message.content), usage
 
 
-def startup_check(output: Path, timeout: float, *, acceptance=None) -> dict:
+def startup_check(output: Path, timeout: float, *, acceptance=None, reuse_build=False) -> dict:
     """Check the actual build and a temporary server, cleaning up its entire tree."""
     if not math.isfinite(timeout):
         cases = getattr(acceptance, "manifest", None) or {}
@@ -89,13 +89,14 @@ def startup_check(output: Path, timeout: float, *, acceptance=None) -> dict:
     bind = getattr(acceptance, "for_application", None)
     if callable(bind):
         acceptance = bind(output)
-    try:
-        build = capture_process([*npm_command(), "run", "build"], cwd=output, timeout=min(timeout, 300),
-                                env={"OPENAI_API_KEY": "", "VISUAL_API_KEY": "", "DEEPSEEK_API_KEY": ""})
-    except subprocess.TimeoutExpired as error:
-        return {"passed": False, "stage": "build", "error": str(error)}
-    if build["returncode"]:
-        return {"passed": False, "stage": "build", "build": build["output"]}
+    if not reuse_build:
+        try:
+            build = capture_process([*npm_command(), "run", "build"], cwd=output, timeout=min(timeout, 300),
+                                    env={"OPENAI_API_KEY": "", "VISUAL_API_KEY": "", "DEEPSEEK_API_KEY": ""})
+        except subprocess.TimeoutExpired as error:
+            return {"passed": False, "stage": "build", "error": str(error)}
+        if build["returncode"]:
+            return {"passed": False, "stage": "build", "build": build["output"]}
     remaining = timeout - (monotonic() - started)
     if remaining <= 0:
         return {"passed": False, "stage": "budget", "error": "Time budget exhausted after build"}
@@ -174,6 +175,7 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
     save_json(arc / "requirements.json", raw)
     save_json(arc / "requirement-contracts.json", contracts)
     workspace = Workspace(output, requirements)
+    build_snapshot = None
     image_cache = {}
     playwright_module = None
     if acceptance is not None and getattr(acceptance, "cli", None):
@@ -282,6 +284,13 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
             if not isinstance(actions, list) or not actions or len(actions) > 20:
                 actions = [{"tool": "invalid"}]
             observations = []
+            checks = [(index, action["tool"]) for index, action in enumerate(actions)
+                      if isinstance(action, dict) and action.get("tool") in ("verify", "finish")]
+            if checks and (len(checks) > 1 or checks[0][0] != len(actions) - 1
+                           or (checks[0][1] == "finish" and len(actions) != 1)):
+                observations.append({"tool": "invalid", "result": {
+                    "error": "Use verify once as the last action, or finish as the only action"}})
+                actions = []
             for action in actions:
                 remaining = deadline-monotonic()
                 if remaining <= 0:
@@ -291,9 +300,20 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                     if not isinstance(action, dict):
                         raise ValueError("Each action must be an object")
                     if action.get("tool") in {"verify", "finish"}:
-                        if len(actions) != 1:
-                            raise ValueError("Verification must be the only action")
-                        result = checker(output, remaining) if checker else startup_check(output, remaining, acceptance=acceptance)
+                        if any("error" in obs["result"] or obs["result"].get("returncode", 0) != 0
+                               for obs in observations):
+                            raise ValueError("Skipped verification because a preceding action failed")
+                        if checker:
+                            result = checker(output, remaining)
+                        else:
+                            reuse = build_snapshot is not None and workspace.build_snapshot() == build_snapshot
+                            build_snapshot = None
+                            remaining = deadline - monotonic()
+                            if remaining <= 0:
+                                raise ValueError("Time budget exhausted before verification")
+                            result = startup_check(output, remaining, acceptance=acceptance, reuse_build=reuse)
+                            result["build_reused"] = reuse
+                            report["build_reuse_count"] = report.get("build_reuse_count", 0) + int(reuse)
                         report["checks"] = result
                         evidence = result.get("acceptance", {})
                         if evidence:
@@ -326,7 +346,19 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                                 result = request_with_retries(analyze, remaining, report.setdefault("transport_retries", []))
                             image_cache[image_key] = result
                     else:
+                        before_build = None
+                        if action.get("tool") == "run":
+                            build_snapshot = None
+                            if action.get("argv") == ["npm", "run", "build"] and checker is None:
+                                before_build = workspace.build_snapshot()
+                                remaining = deadline - monotonic()
+                                if remaining <= 0:
+                                    raise ValueError("Time budget exhausted before build")
                         result = workspace.execute(action, timeout=remaining)
+                        if before_build and result.get("returncode") == 0:
+                            after_build = workspace.build_snapshot()
+                            if after_build and after_build[0] == before_build[0] and after_build[1] is not None:
+                                build_snapshot = after_build
                 except (ValueError, OSError, KeyError, TypeError, RuntimeError, subprocess.TimeoutExpired) as error:
                     result = {"error": str(error)}
                 report["tool_seconds"] += monotonic()-before

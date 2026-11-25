@@ -10,7 +10,7 @@ import unittest
 from uuid import uuid4
 from unittest.mock import Mock, patch
 
-from infrastructure.react_agent.runner import run, request_with_retries
+from infrastructure.react_agent.runner import run, request_with_retries, startup_check
 from openai import APITimeoutError
 import httpx
 from infrastructure.react_agent.requirements import compile_requirements
@@ -516,6 +516,68 @@ description: 'Show "Saved"(role=status) with "Undo"(role=button).'
     def test_verify_action_runs_the_acceptance_gate(self):
         _, report = self.run_agent([{"actions": [{"tool": "verify"}]}], checker=lambda *_: {"passed": True})
         self.assertEqual(report["status"], "BUILD_AND_STARTUP_PASSED")
+
+    def test_batch_can_verify_after_writing_and_skips_verify_after_failed_edit(self):
+        def check(*_):
+            self.assertEqual((self.output / "result.txt").read_text(), "ready")
+            return {"passed": True}
+
+        checker = Mock(side_effect=check)
+        model, report = self.run_agent([
+            {"actions": [{"tool": "replace", "path": "package.json", "old": "not there", "new": "bad"},
+                         {"tool": "verify"}]},
+            {"actions": [{"tool": "write", "path": "result.txt", "content": "ready"}, {"tool": "verify"}]},
+        ], checker=checker, max_steps=2)
+        checker.assert_called_once()
+        self.assertIn("preceding action failed", model.requests[1][-1]["content"])
+        self.assertEqual(report["status"], "BUILD_AND_STARTUP_PASSED")
+
+    def test_verify_reuses_standard_build_for_identical_files_only(self):
+        for change in ("none", "source", "artifact", "command", "failed build", "custom hook"):
+            with self.subTest(change=change):
+                self.output = self.root / change
+
+                def command(_argv, *, cwd, **_):
+                    if change == "failed build":
+                        return {"returncode": 1, "output": "failed", "elapsed_seconds": 0}
+                    for name in ("frontend/dist/index.html", "backend/dist/server.js"):
+                        target = cwd / name
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_text("built", encoding="utf-8")
+                    return {"returncode": 0, "output": "", "elapsed_seconds": 0}
+
+                actions = [{"tool": "run", "argv": ["npm", "run", "build"]}]
+                if change == "source":
+                    actions.append({"tool": "write", "path": "frontend/new.ts", "content": "changed"})
+                elif change == "command":
+                    actions.append({"tool": "run", "argv": ["node", "script.js"]})
+                model = ScriptedModel([{"actions": actions}, {"actions": [{"tool": "verify"}]}])
+                generate = model.generate
+
+                def propose(messages, timeout):
+                    if change == "artifact" and model.requests:
+                        (self.output / "backend/dist/server.js").write_text("modified", encoding="utf-8")
+                    if change == "custom hook" and not model.requests:
+                        package = self.output / "package.json"
+                        data = json.loads(package.read_text(encoding="utf-8"))
+                        data["scripts"]["prebuild"] = "node prepare.mjs"
+                        package.write_text(json.dumps(data), encoding="utf-8")
+                    return generate(messages, timeout)
+
+                model.generate = propose
+                with patch("infrastructure.react_agent.tools.capture_process", side_effect=command), \
+                     patch("infrastructure.react_agent.runner.startup_check", return_value={"passed": True}) as check:
+                    run(self.input, self.output, model=model, install=False)
+                self.assertEqual(check.call_args.kwargs.get("reuse_build", False), change == "none")
+
+    def test_reused_build_still_starts_the_application(self):
+        workspace = self.workspace()
+        with patch("infrastructure.react_agent.runner.capture_process") as build, \
+             patch("infrastructure.react_agent.runner.start_process", side_effect=OSError("launch attempted")) as start:
+            with self.assertRaisesRegex(OSError, "launch attempted"):
+                startup_check(workspace.output, 20, reuse_build=True)
+        build.assert_not_called()
+        start.assert_called_once()
 
     def test_collection_detects_a_case_claim_that_has_no_executable_test(self):
         directory = self.root / "acceptance"

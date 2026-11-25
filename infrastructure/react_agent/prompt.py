@@ -48,8 +48,10 @@ as argument lists, without a shell. Use node scripts for complex execution.
 {"tool":"image","path":"input/reference/example.png"}
 {"tool":"verify","summary":"what was implemented and tested"}
 
-You may batch several actions. Verify must be the only action and runs an independent
-build/startup check and any supplied acceptance suite. Failed checks return observations for repair. Keep long-lived servers
+You may put one verify at the end of an action batch after related edits. If an earlier
+action in that batch fails, verify is skipped. Verify checks the build, startup and
+any supplied acceptance suite. It can reuse a successful standard build when the
+application and build outputs are unchanged. Failed checks return observations for repair. Keep long-lived servers
 inside a test script that starts and closes them. All tools have bounded output/time.
 When runtime_tools supplies a browser executable, use it with Playwright's
 executablePath instead of downloading another browser. A missing Node browser
