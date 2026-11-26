@@ -78,6 +78,29 @@ description: 'Click Save to show "Saved"(role=status) with "Undo"(role=button). 
         self.assertEqual(declarations["{destination}"]["role_alternatives"], ["link"])
         self.assertNotIn("role_alternatives", declarations["Cancel"])
 
+    def test_record_scope_can_refine_a_declared_collection(self):
+        description = ('Within "Active records"(role=region), "Remove"(role=button) removes the chosen record. '
+                       'Each record is a row named "Record A" or "Record B".')
+        (self.input / "requirements.yaml").write_text(yaml.safe_dump({"id": "R", "description": description}),
+                                                     encoding="utf-8")
+        raw, contracts = compile_requirements(self.input)
+        declarations = {item["label"]: item for item in contracts["ui_declarations"]}
+        self.assertEqual(declarations["Remove"]["container"], declarations["Active records"]["id"])
+        plan = self.plan()
+        record = {"role": "row", "name": "Record A",
+                  "within": {"role": "region", "name": "Active records"}}
+        action = {"role": "button", "name": "Remove", "within": record}
+        plan["cases"][0]["steps"] = [{"op": "goto", "url": "/"},
+            {"op": "click", "target": action}, {"op": "expect", "check": "hidden", "target": record}]
+        [case] = validate_plan(raw, contracts, plan)
+        self.assertEqual(case["steps"][1]["target"]["within"], record)
+        for container in ({"role": "region", "name": "Archived records"}, None):
+            with self.subTest(container=container), self.assertRaisesRegex(ValueError, "declared container"):
+                action["within"] = {"role": "row", "name": "Record A"}
+                if container:
+                    action["within"]["within"] = container
+                validate_plan(raw, contracts, plan)
+
     def test_exact_text_locator_cannot_assert_unrelated_content(self):
         plan = self.plan()
         step = {"op": "expect", "check": "contains_text", "target": {"text": "Book trip"}, "value": "AA17"}

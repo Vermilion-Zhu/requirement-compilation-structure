@@ -55,6 +55,8 @@ row/item and each notification action under the original named feedback. For a
 removal, assert absence in the specified collection. Check unrelated views separately.
 Declaration targets omit name. If a declaration already supplies container, omit within
 and let the backend apply that ownership. Use within for originally unspecified ownership.
+To target an action inside one record in a declared collection, use the exact action
+role/name and nest the named record under that same collection in the within chain.
 Declaration templates such as {title} use the case variable named title.
 For descriptive slots such as {containing shelf name}, supply target bindings mapping
 the exact slot to a case variable, e.g. {"declaration":"UI-id",
@@ -170,9 +172,14 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                     parent = declarations[declared["container"]]
                     parent_name = parent.get("resolved_accessible_name",
                                              parent.get("default_accessible_name", parent["label"]))
-                    if not isinstance(scope, dict) or (scope.get("declaration") != parent["id"]
-                            and (scope.get("role"), scope.get("name")) != (parent["role"], parent_name)):
-                        raise ValueError("Target scope disagrees with the declared container")
+                    while isinstance(scope, dict):
+                        if (scope.get("declaration") == parent["id"]
+                                or (scope.get("role"), scope.get("name")) == (parent["role"], parent_name)):
+                            break
+                        scope = scope.get("within")
+                    else:
+                        raise ValueError(f"Target scope disagrees with the declared container for {label!r}: "
+                                         f"include {parent['role']} {parent_name!r} ({parent['id']}) in the within chain.")
                 if ("container" in declared or declared.get("role_alternatives")) and "within" not in value:
                     value["declaration"] = declared["id"]
                     del value["role"], value["name"]
