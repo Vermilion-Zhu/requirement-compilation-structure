@@ -15,6 +15,7 @@ from openai import APITimeoutError
 import httpx
 from infrastructure.react_agent.requirements import compile_requirements
 from infrastructure.react_agent.acceptance import generate_tests
+from infrastructure.react_agent.test_plan import compile_plan
 from infrastructure.react_agent.verification import BrowserSuite, summarize, verification_feedback
 from infrastructure.react_agent.tools import Workspace
 from infrastructure.react_agent.provenance import fingerprint
@@ -425,6 +426,36 @@ class ReactAgentTests(unittest.TestCase):
         self.assertNotIn("Another flow", content)
         self.assertIn("full evidence", (self.output / ".arc/react-trajectory.jsonl").read_text())
         self.assertEqual(report["status"], "BUILD_AND_STARTUP_PASSED")
+
+    def test_focused_pass_advances_without_model_call_and_requires_full_acceptance(self):
+        (self.input / "requirements.yaml").write_text("id: R\ndescription: Open the notes\n", encoding="utf-8")
+        directory = self.root / "acceptance"
+        plan = {"cases": [{"requirement_id": "R", "title": f"Notes {index}", "source": "requirements.yaml#/description",
+                          "steps": [{"op": "goto", "url": "/"},
+                                    {"op": "expect", "check": "visible", "target": {"text": "Notes"}}]}
+                         for index in range(13)]}
+        cases = compile_plan(self.input, directory, plan)["cases"]
+        cli = self.root / "node_modules/@playwright/test/cli.js"
+        cli.parent.mkdir(parents=True)
+        cli.write_text("// stub", encoding="utf-8")
+        suite = BrowserSuite(directory, cli)
+        focused = {"passed": True, "build": True, "acceptance": {"kind": "ACCEPTANCE_PASSED",
+            "cases": [{**cases[0], "status": "PASSED"}], "requirements": {"R": {"status": "UNVERIFIED"}}}}
+        failure = {"passed": False, "build": True, "acceptance": {"kind": "ASSERTION_FAILURE",
+            "cases": [{**cases[-1], "status": "FAILED", "errors": [{"message": "Heading did not appear"}]}],
+            "requirements": {"R": {"status": "FAILED"}}}}
+        final = {"passed": True, "build": True, "acceptance": {"kind": "ACCEPTANCE_PASSED",
+            "cases": [{**case, "status": "PASSED"} for case in cases], "requirements": {"R": {"status": "PASSED"}}}}
+        action = {"actions": [{"tool": "verify"}]}
+        with patch("infrastructure.react_agent.runner.startup_check", side_effect=[focused, failure, final]) as check:
+            model, report = self.run_agent([action, action], acceptance=suite, max_steps=2)
+        self.assertEqual([call.kwargs["selection"] for call in check.call_args_list],
+                         [[cases[0]["selection_tag"]], None, None])
+        self.assertEqual(report["steps"], 2)
+        self.assertEqual(report["usage"]["total_tokens"], 30)
+        self.assertIn("Heading did not appear", model.requests[1][-1]["content"])
+        self.assertEqual([check["mode"] for check in report["verification_schedule"]], ["sample", "full", "full"])
+        self.assertTrue(report["behavior_verified"])
 
     def failed_named_record_check(self, field="book"):
         error = "locator.click: Timeout 10000ms exceeded.\nCall log:\n- waiting for " + field + " [" + str(uuid4()) + "]"

@@ -257,6 +257,47 @@ description: 'Click Save to show "Saved"(role=status) with "Undo"(role=button). 
         source = (self.root / "tests/acceptance.spec.ts").read_text(encoding="utf-8")
         self.assertIn('"title": "Save and undo"', source)
         self.assertIn('test(plan.requirement_id + " / " + plan.title', source)
+        self.assertIn(report["cases"][0]["selection_tag"], source)
+        self.assertNotIn("selection_tag", plan["cases"][0])
+
+    @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
+    def test_frozen_case_selection_uses_exact_identity_and_full_check_includes_failures(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b"<main><h1>Notes</h1></main>")
+
+            def log_message(self, *args):
+                pass
+
+        cases = [{"requirement_id": "R", "title": title, "source": "requirements.yaml#/description",
+                  "steps": [{"op": "goto", "url": "/"},
+                            {"op": "expect", "check": "visible", "target": {"role": "heading", "name": name}}]}
+                 for title, name in [("Open (notes) +", "Notes"), ("Open (notes) + details", "Missing")]]
+        directory = self.root / "tagged"
+        manifest = compile_plan(self.input, directory, {"cases": cases})
+        tags = [case["selection_tag"] for case in manifest["cases"]]
+        suite = BrowserSuite(directory, Path(os.environ["REACT_PLAYWRIGHT_CLI"]),
+                             channel=os.environ.get("REACT_BROWSER_CHANNEL"))
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                url = f"http://127.0.0.1:{server.server_port}"
+                focused = suite(url, self.root / "focused", 30, selection=tags[:1])
+                final = suite(url, self.root / "final", 30)
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+        self.assertTrue(focused["passed"], focused)
+        self.assertEqual([item["selection_tag"] for item in focused["cases"]], tags[:1])
+        self.assertEqual(focused["selection"], {"selected": 1, "executed": 1, "not_selected": 1, "not_executed": 0})
+        self.assertEqual(focused["requirements"]["R"]["status"], "UNVERIFIED")
+        self.assertFalse(final["passed"], final)
+        self.assertEqual(final["selection"], {"selected": 2, "executed": 2, "not_selected": 0, "not_executed": 0})
+        self.assertIn("plan_failure", next(item for item in final["cases"] if item["status"] == "FAILED"))
 
     def template_plan(self, label, variables=None, **target_options):
         original = {'id': 'R', 'description': f'The parent action uses the actual object name: "{label}"(role=button).'}

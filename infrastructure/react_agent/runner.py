@@ -15,11 +15,12 @@ from urllib.request import ProxyHandler, build_opener
 from uuid import uuid4
 from hashlib import sha256
 
+from infrastructure.react_agent.acceptance_schedule import AcceptanceSchedule
 from infrastructure.react_agent.prompt import INSTRUCTIONS
 from infrastructure.react_agent.provenance import fingerprint as framework_fingerprint
 from infrastructure.react_agent.requirements import compile_requirements
 from infrastructure.react_agent.tools import Workspace
-from infrastructure.react_agent.verification import verification_failure_key, verification_feedback
+from infrastructure.react_agent.verification import BrowserSuite, verification_failure_key, verification_feedback
 from infrastructure.shared.models.text import TextModel, parse_json_object, reasoning_arguments
 from infrastructure.shared.project.initialize import initialize_project
 from infrastructure.utils.files import save_json
@@ -80,15 +81,17 @@ class ConversationModel(TextModel):
         return parse_json_object(response.choices[0].message.content), usage
 
 
-def startup_check(output: Path, timeout: float, *, acceptance=None, reuse_build=False) -> dict:
+def startup_check(output: Path, timeout: float, *, acceptance=None, reuse_build=False, selection=None) -> dict:
     """Check the actual build and a temporary server, cleaning up its entire tree."""
     if not math.isfinite(timeout):
         cases = getattr(acceptance, "manifest", None) or {}
-        timeout = 360 + sum(30 + 2 * case.get("step_count", 0) for case in cases.get("cases", []))
+        selected = None if selection is None else set(selection)
+        timeout = 360 + sum(30 + 2 * case.get("step_count", 0) for case in cases.get("cases", [])
+                            if selected is None or case.get("selection_tag") in selected)
     started = monotonic()
     bind = getattr(acceptance, "for_application", None)
     if callable(bind):
-        acceptance = bind(output)
+        acceptance = bind(output) if selection is None else bind(output, selection=selection)
     if not reuse_build:
         try:
             build = capture_process([*npm_command(), "run", "build"], cwd=output, timeout=min(timeout, 300),
@@ -153,6 +156,10 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
     progress_passed = 0
     last_failure = None
     repeated_verifications = 0
+    full_failure_revision = None
+    schedule = None
+    if checker is None and isinstance(acceptance, BrowserSuite) and acceptance.selectable_cases:
+        schedule = AcceptanceSchedule(acceptance.selectable_cases)
     manifest = getattr(acceptance, "manifest", None)
     uncovered_requirements = set()
     if isinstance(manifest, dict):
@@ -227,6 +234,36 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
     def record(event):
         with trajectory.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(event, ensure_ascii=False) + "\n")
+
+    def scheduled_check(step, reuse):
+        """Advance through green focused checks without asking the model to verify again."""
+        nonlocal full_failure_revision
+        while True:
+            mode, tags = schedule.choose() if step < hard_step_limit else ("full", None)
+            before = workspace.build_snapshot() if tags else None
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                return {"passed": False, "stage": "budget", "error": "Time budget exhausted before verification"}
+            result = startup_check(output, remaining, acceptance=acceptance, reuse_build=reuse, selection=tags)
+            evidence = result.get("acceptance", {})
+            schedule.observe(mode, evidence)
+            if mode == "full":
+                full_failure_revision = workspace.revision if evidence.get("kind") == "ASSERTION_FAILURE" else None
+            selection = {"mode": mode, **evidence.get("selection", {}), "deferred": len(schedule.deferred())}
+            result.update(verification_selection=selection, build_reused=reuse)
+            report["build_reuse_count"] = report.get("build_reuse_count", 0) + int(reuse)
+            event = {"step": step, **selection, "result": evidence.get("kind", result.get("stage")),
+                     "browser_seconds": evidence.get("stats", {}).get("duration", 0) / 1000,
+                     "build_reused": reuse}
+            report.setdefault("verification_schedule", []).append(event)
+            record({"verification": event})
+            print(f"[VERIFY] {mode} | {selection.get('executed', 0)}/{selection.get('selected', 0)} executed"
+                  f" | {selection['deferred']} deferred | {event['browser_seconds']:.1f}s browser", flush=True)
+            if mode == "full" or not result.get("passed") or not evidence:
+                return result
+            after = workspace.build_snapshot() if before else None
+            reuse = bool(after and before[0] == after[0] and after[1] is not None
+                         and (not reuse or after == before))
 
     try:
         if install:
@@ -311,9 +348,12 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                             remaining = deadline - monotonic()
                             if remaining <= 0:
                                 raise ValueError("Time budget exhausted before verification")
-                            result = startup_check(output, remaining, acceptance=acceptance, reuse_build=reuse)
-                            result["build_reused"] = reuse
-                            report["build_reuse_count"] = report.get("build_reuse_count", 0) + int(reuse)
+                            if schedule is not None:
+                                result = scheduled_check(step, reuse)
+                            else:
+                                result = startup_check(output, remaining, acceptance=acceptance, reuse_build=reuse)
+                                result["build_reused"] = reuse
+                                report["build_reuse_count"] = report.get("build_reuse_count", 0) + int(reuse)
                         report["checks"] = result
                         evidence = result.get("acceptance", {})
                         if evidence:
@@ -323,7 +363,7 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                                     report["requirements"][rid] = {**report["requirements"][rid], "status": "UNVERIFIED"}
                         if evidence.get("kind") in {"CHECK_ENVIRONMENT_ERROR", "TEST_SUITE_ERROR", "TEST_SUITE_CHANGED"}:
                             report.update(status=evidence["kind"])
-                        if result.get("passed"):
+                        if result.get("passed") and result.get("verification_selection", {}).get("mode", "full") == "full":
                             verified = bool(evidence) and all(item["status"] == "PASSED" for item in report["requirements"].values())
                             status = "BUILD_AND_STARTUP_PASSED"
                             if evidence:
@@ -349,6 +389,7 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                         before_build = None
                         if action.get("tool") == "run":
                             build_snapshot = None
+                            full_failure_revision = None
                             if action.get("argv") == ["npm", "run", "build"] and checker is None:
                                 before_build = workspace.build_snapshot()
                                 remaining = deadline - monotonic()
@@ -376,7 +417,15 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                     feedback = verification_feedback(projection)
                     observation = {**observation, "result": feedback}
                     failure = verification_failure_key(feedback)
-                    if failure is not None and all(result.get(key) is True for key in ("build", "health", "page")):
+                    if (schedule is not None and schedule.stalled and workspace.revision == full_failure_revision
+                            and feedback.get("status") == "ASSERTION_FAILURE"):
+                        report.update(status="VERIFICATION_STALLED",
+                            verification_stall={"verification_selection": result["verification_selection"],
+                                                "feedback": {**feedback, "report_path": path.relative_to(output).as_posix()}})
+                        record({"step": step, "verification_stall": report["verification_stall"]})
+                        print("[REACT] Stopping after the full and focused checks confirmed the same deferred failure.", flush=True)
+                    elif schedule is None and failure is not None and all(
+                            result.get(key) is True for key in ("build", "health", "page")):
                         current_failure = (workspace.revision, failure)
                         repeated_verifications = repeated_verifications + 1 if current_failure == last_failure else 1
                         last_failure = current_failure
@@ -432,7 +481,6 @@ def main():
     args = parser.parse_args()
     acceptance = None
     if args.acceptance_dir:
-        from infrastructure.react_agent.verification import BrowserSuite
         if not args.playwright_cli:
             parser.error("--acceptance-dir requires --playwright-cli")
         if args.acceptance_dir.resolve().is_relative_to(args.output_dir.resolve()):

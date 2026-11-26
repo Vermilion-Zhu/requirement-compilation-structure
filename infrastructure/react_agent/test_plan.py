@@ -379,6 +379,9 @@ def compile_plan(requirements: Path, output: Path, plan: dict, *, require_covera
     cases = validate_plan(raw, contracts, plan, require_coverage=require_coverage)
     if not cases:
         raise ValueError("A compiled test suite needs at least one valid case")
+    for case in cases:
+        identity = json.dumps([case["scenario_id"], case["title"]], ensure_ascii=False)
+        case["selection_tag"] = "@arc-" + sha256(identity.encode("utf-8")).hexdigest()
     scenario_sources = contracts["scenario_sources"]
     missing = sorted(scenario_sources.keys() - {case["scenario_id"] for case in cases})
     output = output.resolve()
@@ -392,7 +395,7 @@ def compile_plan(requirements: Path, output: Path, plan: dict, *, require_covera
     source += '''for (const plan of cases) {
   test.describe(() => {
     test.setTimeout((30 + 2 * plan.steps.length) * 1000);
-    test(plan.requirement_id + " / " + plan.title, async ({ applicationURL, page }) => {
+    test(plan.requirement_id + " / " + plan.title, { tag: plan.selection_tag }, async ({ applicationURL, page }) => {
       await execute(page, plan, declarations, applicationURL);
     });
   });
@@ -405,6 +408,7 @@ def compile_plan(requirements: Path, output: Path, plan: dict, *, require_covera
               "requirement_sha256": contracts["requirement_sha256"],
               "cases": [{"requirement_id": case["requirement_id"], "source": case["source"], "scenario_id": case["scenario_id"],
                          "file": "acceptance.spec.ts", "title": case["requirement_id"] + " / " + case["title"],
+                         "selection_tag": case["selection_tag"],
                          "ui_checks": case["ui_checks"], "step_count": len(case["steps"])} for case in cases],
               "uncovered_scenarios": missing,
               "uncovered_requirements": sorted({scenario_sources[source] for source in missing}), "files": {}}

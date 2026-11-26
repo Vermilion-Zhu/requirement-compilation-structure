@@ -30,7 +30,9 @@ Do not replace working functionality with placeholders or remove assertions to p
 Implement functional workflows first and consult references to resolve specific visual uncertainties.
 Preserve requirement-backed navigation and breadcrumbs when diagnosing ambiguous test locators.
 Use verify after implementing the requested workflows. It runs checks and returns
-failures for application repair. A passing check completes the run.
+failures for application repair. The controller chooses which frozen cases to run.
+A focused pass is local evidence; full frozen acceptance completes the run.
+Continue with other reported failures when a case is deferred. The final suite includes it.
 When frozen_acceptance is available, verify runs the supplied independent scenarios.
 Use verify for the first browser check. After its feedback, use targeted self-checks
 for debugging and let the frozen suite provide full scenario acceptance.

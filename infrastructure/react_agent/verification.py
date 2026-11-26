@@ -111,6 +111,10 @@ def verification_feedback(result: dict) -> dict:
         return feedback
 
     feedback.update(stage="acceptance", status=acceptance.get("kind", "ACCEPTANCE_RESULT"))
+    if selection := result.get("verification_selection"):
+        feedback["selection"] = selection
+        if feedback["passed"] and selection["mode"] != "full":
+            feedback["status"] = "SELECTED_CASES_PASSED"
     cases = acceptance.get("cases", [])
     counts = Counter(case.get("status") for case in cases)
     if cases:
@@ -203,31 +207,46 @@ class BrowserSuite:
             for name, digest in self.manifest.get("files", {}).items():
                 if self.hashes.get(name) != digest:
                     raise ValueError("Acceptance files differ from their compilation manifest")
+        self.cases = (self.manifest or {}).get("cases", [])
+        self.case_inventory = {((self.directory / case["file"]).resolve(), case["title"]): case for case in self.cases}
+        tags = [case.get("selection_tag") for case in self.cases]
+        self.selectable_cases = (self.cases if tags and
+            all(isinstance(tag, str) and re.fullmatch(r"@arc-[a-f0-9]{64}", tag) for tag in tags)
+            and len(set(tags)) == len(tags) and len(self.case_inventory) == len(tags) else [])
 
     def snapshot(self):
         return {path.relative_to(self.directory).as_posix(): sha256(path.read_bytes()).hexdigest()
                 for path in self.directory.rglob("*") if path.is_file() and
                 not any(part in {"node_modules", ".git"} for part in path.relative_to(self.directory).parts)}
 
-    def for_application(self, root: Path):
+    def for_application(self, root: Path, *, selection=None):
         """Bind the application root without sharing mutable run state across checks."""
-        return lambda url, artifacts, timeout: self(url, artifacts, timeout, application_root=root.resolve())
+        return lambda url, artifacts, timeout: self(
+            url, artifacts, timeout, application_root=root.resolve(), selection=selection)
 
     def collect(self, artifacts: Path, timeout: float = 30) -> dict:
         """Check executable case inventory against the compiler's evidence manifest."""
         return self("http://127.0.0.1:9", artifacts, timeout, collect_only=True)
 
-    def __call__(self, url: str, artifacts: Path, timeout: float, *, collect_only=False, application_root=None) -> dict:
+    def __call__(self, url: str, artifacts: Path, timeout: float, *,
+                 collect_only=False, application_root=None, selection=None) -> dict:
         artifacts = artifacts.resolve()
         if self.snapshot() != self.hashes:
             return {"passed": False, "kind": "TEST_SUITE_CHANGED", "error": "Frozen acceptance files changed"}
+        expected = self.case_inventory
+        if selection is not None:
+            tags = set(selection)
+            expected = {identity: case for identity, case in self.case_inventory.items()
+                        if case.get("selection_tag") in tags}
+            if not self.selectable_cases or not tags or len(expected) != len(selection):
+                return {"passed": False, "kind": "TEST_SUITE_ERROR", "error": "Invalid frozen case selection"}
         artifacts.mkdir(parents=True, exist_ok=True)
         use = {"baseURL": url, "screenshot": "only-on-failure", "trace": "retain-on-failure", "actionTimeout": 10000}
         if self.channel:
             use["channel"] = self.channel
         config = {"testDir": str(self.directory), "testMatch": "*.spec.ts", "workers": 1,
                   "retries": 0, "fullyParallel": False, "timeout": self.test_timeout,
-                  "maxFailures": self.max_failures,
+                  "maxFailures": self.max_failures if selection is None else 2,
                   "outputDir": str(artifacts / "artifacts"), "use": use}
         path = artifacts / "playwright.config.cjs"
         path.write_text("module.exports=" + json.dumps(config), encoding="utf-8")
@@ -241,6 +260,8 @@ class BrowserSuite:
             command = ["node", str(self.cli), "test", "--config", str(path), "--reporter=json"]
             if collect_only:
                 command.append("--list")
+            if selection is not None:
+                command.extend(["--grep", r"(?:^|\s)(?:" + "|".join(map(re.escape, selection)) + r")(?=\s|$)"])
             process = capture_process(command,
                                       cwd=artifacts, timeout=timeout, env=environment)
         except subprocess.TimeoutExpired:
@@ -259,20 +280,26 @@ class BrowserSuite:
             requirement_ids = [Path(case["file"]).name.removesuffix(".spec.ts")]
             if self.manifest:
                 observed_file = Path(case["file"])
-                if not observed_file.is_absolute():
-                    observed_file = self.directory / observed_file
-                observed.add((observed_file.resolve(), case["title"]))
-                matches = [item for item in self.manifest["cases"] if item["title"] == case["title"] and
-                           (self.directory / item["file"]).resolve() == observed_file.resolve()]
-                requirement_ids = [item["requirement_id"] for item in matches] or ["UNMAPPED"]
+                identity = ((self.directory / observed_file).resolve(), case["title"])
+                claim = self.case_inventory.get(identity)
+                observed.add(identity)
+                requirement_ids = [claim["requirement_id"]] if claim else ["UNMAPPED"]
+                if claim:
+                    case.update({key: claim[key] for key in ("selection_tag", "scenario_id") if key in claim})
             case["requirement_ids"] = requirement_ids
             for rid in requirement_ids:
                 requirements.setdefault(rid, []).append(case["status"])
         if self.manifest:
-            missing = [item for item in self.manifest["cases"] if
-                       ((self.directory / item["file"]).resolve(), item["title"]) not in observed]
-            if missing or "UNMAPPED" in requirements:
+            missing = [item for identity, item in expected.items() if identity not in observed]
+            if missing or observed - expected.keys() or len(observed) != len(result["cases"]):
                 result.update(passed=False, kind="TEST_SUITE_ERROR", missing_case_claims=missing)
+            for identity, claim in self.case_inventory.items():
+                if identity not in expected or identity not in observed:
+                    requirements.setdefault(claim["requirement_id"], []).append("UNVERIFIED")
+            executed = sum(case["status"] in {"PASSED", "FAILED"} for case in result["cases"])
+            result["selection"] = {"selected": len(expected), "executed": executed,
+                "not_selected": len(self.case_inventory) - len(expected),
+                "not_executed": max(0, len(expected) - executed)}
         result["requirements"] = {rid: {"status": "FAILED" if "FAILED" in states else
             "PASSED" if all(state == "PASSED" for state in states) else "UNVERIFIED", "cases": len(states)}
             for rid, states in requirements.items()}

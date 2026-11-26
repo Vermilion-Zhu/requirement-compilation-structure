@@ -8,7 +8,7 @@ type Step = { op: string; target?: Target; value?: string | number | string[]; k
   comparison?: "members" | "ordered" | "nondecreasing" | "nonincreasing" };
 type Declaration = { id: string; role: string; label: string; container?: string;
   default_accessible_name?: string; resolved_accessible_name?: string; role_alternatives?: string[] };
-export type CasePlan = { requirement_id: string; title: string; source: string;
+export type CasePlan = { requirement_id: string; title: string; source: string; selection_tag: string;
   variables?: Record<string, { value: string; unique?: boolean }>; steps: Step[]; ui_checks?: string[] };
 
 function interpolate(value: string, variables: Record<string, string>): string {
