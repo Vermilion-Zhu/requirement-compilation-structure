@@ -504,6 +504,22 @@ description: 'Click Save to show "Saved"(role=status) with "Undo"(role=button). 
             with self.subTest(step=step), self.assertRaises(ValueError):
                 validate_plan(self.raw, self.contracts, plan)
 
+    def test_actor_is_an_optional_static_name_on_navigation_only(self):
+        plan = self.plan()
+        steps = plan["cases"][0]["steps"]
+        steps[0]["actor"] = "author"
+        steps.insert(1, {"op": "goto", "url": "/", "actor": "viewer"})
+        [case] = validate_plan(self.raw, self.contracts, plan)
+        self.assertEqual([step["actor"] for step in case["steps"][:2]], ["author", "viewer"])
+        for invalid in ("", "${name}", {"name": "viewer"}):
+            with self.subTest(actor=invalid), self.assertRaisesRegex(ValueError, "actor"):
+                steps[1]["actor"] = invalid
+                validate_plan(self.raw, self.contracts, plan)
+        steps[1]["actor"] = "viewer"
+        steps[2]["actor"] = "viewer"
+        with self.assertRaisesRegex(ValueError, "browser-step options"):
+            validate_plan(self.raw, self.contracts, plan)
+
     def test_declared_names_and_ownership_cannot_be_overridden_in_the_plan(self):
         for change in ({"name": "Something else"}, {"within": {"role": "main"}}):
             plan = self.plan()
@@ -839,6 +855,55 @@ server.listen(Number(process.env.PORT),'127.0.0.1',()=>{
         result = suite.for_application(application)("http://127.0.0.1:9", self.root / "isolated-results", 180)
         self.assertTrue(result["passed"], result)
         self.assertEqual(result["stats"]["expected"], 2)
+
+    @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
+    def test_named_actors_share_application_data_but_keep_separate_sessions(self):
+        (self.input / "requirements.yaml").write_text(
+            "id: R\ndescription: Two users independently sign in and read the same saved record.\n", encoding="utf-8")
+        appearance = lambda name: {"op": "expect", "check": "visible", "target": {"role": "heading", "name": name}}
+        click = lambda name: {"op": "click", "target": {"role": "link", "name": name}}
+        plan = {"cases": [{"requirement_id": "R", "title": "Shared record", "source": "requirements.yaml#/description",
+                           "steps": [
+                               {"op": "goto", "url": "/", "actor": "author"},
+                               click("Sign in as author"), appearance("author / author"),
+                               click("Save shared record"), appearance("Saved by author"),
+                               {"op": "goto", "url": "/", "actor": "viewer"},
+                               appearance("anonymous / anonymous"), appearance("Saved by author"),
+                               click("Sign in as viewer"), appearance("viewer / viewer"),
+                               {"op": "goto", "url": "/", "actor": "author"},
+                               appearance("author / author"), appearance("Saved by author"),
+                               {"op": "reload"}, appearance("author / author"),
+                               {"op": "goto", "url": "/", "actor": "viewer"}, appearance("viewer / viewer"),
+                           ]}]}
+        directory = self.root / "multi-actor-suite"
+        compile_plan(self.input, directory, plan)
+        application = self.root / "multi-actor-app"
+        server = application / "backend/dist/server.js"
+        server.parent.mkdir(parents=True)
+        server.write_text('''const http = require("node:http");
+let savedBy;
+const server = http.createServer((request, response) => {
+  const login = /^\\/login-(author|viewer)$/.exec(request.url);
+  const user = (request.headers.cookie || "").match(/user=(author|viewer)/)?.[1] || "anonymous";
+  if (login) response.setHeader("Set-Cookie", "user=" + login[1] + "; Path=/");
+  if (request.url === "/save" && user !== "anonymous") savedBy = user;
+  response.setHeader("Content-Type", "text/html");
+  response.end('<h1 id="identity"></h1>' +
+    (login ? '<script>localStorage.setItem("user", ' + JSON.stringify(login[1]) +
+      '); location.replace("/");</script>' : '<script>document.getElementById("identity").textContent = ' +
+      JSON.stringify(user + " / ") + ' + (localStorage.getItem("user") || "anonymous");</script>') +
+    (savedBy ? '<h2>Saved by ' + savedBy + '</h2>' : '') +
+    '<a href="/login-author">Sign in as author</a><a href="/login-viewer">Sign in as viewer</a>' +
+    '<a href="/save">Save shared record</a>');
+});
+server.listen(Number(process.env.PORT), "127.0.0.1", () => {
+  console.log("Application listening at http://127.0.0.1:" + server.address().port);
+});
+''', encoding="utf-8")
+        suite = BrowserSuite(directory, Path(os.environ["REACT_PLAYWRIGHT_CLI"]),
+                             channel=os.environ.get("REACT_BROWSER_CHANNEL"))
+        result = suite.for_application(application)("http://127.0.0.1:9", self.root / "actor-results", 60)
+        self.assertTrue(result["passed"], result)
 
 
 if __name__ == "__main__":

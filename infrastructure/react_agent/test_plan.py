@@ -44,6 +44,10 @@ and reach the common destination from there. Avoid a click available in only one
 Start each case with goto using the original entry path.
 
 Steps have op and relevant fields. goto uses url (same-origin path), reload has no target.
+For source workflows with different signed-in users, give each a separate session using
+{"op":"goto","url":"/","actor":"reviewer"}. A new actor starts with empty browser storage;
+returning to an existing actor retains that session. Without actor, keep using the current
+session. All actors share the case's application data and sign in through the visible UI.
 Other steps use target. A target is {role,name}, {text}, or {declaration:"UI-id"}.
 Targets can have within with another target. Role/name matching is exact.
 Scope submit actions to the original named form or dialog. Check uniqueness within the
@@ -285,6 +289,8 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                 selector["within"] = scope
             record_check = step["op"] == "expect" and step.get("check") == "record_keys"
             fields = {"op", "target", "url", "value", "key", "check"}
+            if operation == "goto":
+                fields.add("actor")
             order_check = step["op"] == "expect" and step.get("check") in ("relative_order", "numeric_order")
             if record_check or (order_check and step["check"] == "numeric_order"):
                 fields.add("comparison")
@@ -296,6 +302,9 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                 url = step.get("url")
                 if not isinstance(url, str) or not url.startswith("/") or url.startswith("//") or "\\" in url:
                     raise ValueError("Test navigation must use a same-origin path")
+                actor = step.get("actor")
+                if "actor" in step and (not isinstance(actor, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", actor)):
+                    raise ValueError(f"{scenario_id}, step {index}: actor must be a static session name")
                 supplied_variables.update(VARIABLE.findall(url))
             elif step["op"] != "reload":
                 references = target(step.get("target"), variables, used, case["requirement_id"])

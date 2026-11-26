@@ -29,6 +29,7 @@ Use real browser/API tests for behavior. A successful build alone proves compila
 Do not replace working functionality with placeholders or remove assertions to pass.
 Implement functional workflows first and consult references to resolve specific visual uncertainties.
 Preserve requirement-backed navigation and breadcrumbs when diagnosing ambiguous test locators.
+Treat test actors as separate browser sessions and follow the site's session rules on navigation.
 Use verify after implementing the requested workflows. It runs checks and returns
 failures for application repair. The controller chooses which frozen cases to run.
 A focused pass is local evidence; full frozen acceptance completes the run.

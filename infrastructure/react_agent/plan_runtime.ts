@@ -1,9 +1,9 @@
-import { expect, test, type Locator, type Page } from "@playwright/test";
+import { expect, test, type BrowserContext, type Locator, type Page } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 
 type Target = { role?: string; name?: string; text?: string; declaration?: string; within?: Target;
   bindings?: Record<string, string> };
-type Step = { op: string; target?: Target; value?: string | number | string[]; key?: string; url?: string;
+type Step = { op: string; target?: Target; value?: string | number | string[]; key?: string; url?: string; actor?: string;
   check?: string; items?: Target | Target[];
   comparison?: "members" | "ordered" | "nondecreasing" | "nonincreasing" };
 type Declaration = { id: string; role: string; label: string; container?: string;
@@ -177,8 +177,8 @@ function pagePath(page: Page): string {
 }
 
 function describeStep(step: Step, index: number) {
-  const { op, target, check, key, items, comparison } = step;
-  return { number: index + 1, op, target, check, key, items, comparison };
+  const { op, target, check, key, items, comparison, actor } = step;
+  return { number: index + 1, op, target, check, key, items, comparison, actor };
 }
 
 async function executeStep(page: Page, step: Step, variables: Record<string, string>,
@@ -253,21 +253,39 @@ export async function execute(page: Page, plan: CasePlan, declarations: Record<s
   const annotations = test.info().annotations;
   const diagnostic = { type: "arc-plan-step", description: "" };
   annotations.push(diagnostic);
-  for (const [index, step] of plan.steps.entries()) {
-    const location = {
-      source: plan.source,
-      step: describeStep(step, index),
-      previous_step: index > 0 ? describeStep(plan.steps[index - 1], index - 1) : null,
-      page_path_before_step: pagePath(page),
-    };
-    // Record the active step before awaiting it so a test timeout can still report where it stopped.
-    diagnostic.description = JSON.stringify(location);
-    try {
-      await executeStep(page, step, variables, declarations, applicationURL);
-    } catch (error) {
-      diagnostic.description = JSON.stringify({ ...location, page_path_at_error: pagePath(page) });
-      throw error;
+  let activeActor = plan.steps[0].actor ?? "default";
+  const actorPages = new Map([[activeActor, page]]);
+  const actorContexts: BrowserContext[] = [];
+  try {
+    for (const [index, step] of plan.steps.entries()) {
+      activeActor = step.actor ?? activeActor;
+      let actorPage = actorPages.get(activeActor);
+      const location = {
+        source: plan.source,
+        step: describeStep(step, index),
+        previous_step: index > 0 ? describeStep(plan.steps[index - 1], index - 1) : null,
+        actor: activeActor === "default" ? undefined : activeActor,
+        page_path_before_step: actorPage ? pagePath(actorPage) : undefined,
+      };
+      // Record the active step before awaiting it so a test timeout can still report where it stopped.
+      diagnostic.description = JSON.stringify(location);
+      try {
+        if (!actorPage) {
+          const browser = page.context().browser();
+          if (!browser) throw new Error("Named test actors need a Playwright browser fixture");
+          const context = await browser.newContext({ storageState: { cookies: [], origins: [] } });
+          actorContexts.push(context);
+          actorPage = await context.newPage();
+          actorPages.set(activeActor, actorPage);
+        }
+        await executeStep(actorPage, step, variables, declarations, applicationURL);
+      } catch (error) {
+        diagnostic.description = JSON.stringify({ ...location, page_path_at_error: actorPage ? pagePath(actorPage) : undefined });
+        throw error;
+      }
     }
+    annotations.splice(annotations.indexOf(diagnostic), 1);
+  } finally {
+    await Promise.allSettled(actorContexts.map(context => context.close()));
   }
-  annotations.splice(annotations.indexOf(diagnostic), 1);
 }
