@@ -11,7 +11,7 @@ from uuid import uuid4
 from unittest.mock import Mock, patch
 
 from infrastructure.react_agent.runner import run, request_with_retries, startup_check
-from openai import APITimeoutError
+from openai import APITimeoutError, BadRequestError
 import httpx
 from infrastructure.react_agent.requirements import compile_requirements
 from infrastructure.react_agent.acceptance import generate_tests
@@ -44,6 +44,35 @@ class ReactAgentTests(unittest.TestCase):
             self.assertEqual(request_with_retries(request, 300, events), "ok")
         self.assertEqual(request.call_count, 2)
         self.assertEqual(len(events), 1)
+
+    def test_proxy_wrapped_connection_reset_retries_the_same_request(self):
+        response = httpx.Response(400, request=httpx.Request("POST", "https://example.com"))
+        payload = {"type": "model_proxy_error",
+                   "upstream": {"code": "proxy_error", "type": "invalid_request_error",
+                                "message": 'Post "https://example.com": read: connection reset by peer'}}
+        for body in (payload, {"error": payload}):
+            with self.subTest(body=body):
+                error = BadRequestError("Model proxy error", response=response, body=body)
+                request = Mock(side_effect=[error, "ok"])
+                events = []
+                with patch("infrastructure.react_agent.runner.sleep"):
+                    self.assertEqual(request_with_retries(request, 300, events), "ok")
+                self.assertEqual(request.call_count, 2)
+                self.assertEqual([event["status_code"] for event in events], [400])
+
+    def test_proxy_wrapped_invalid_request_is_not_retried(self):
+        response = httpx.Response(400, request=httpx.Request("POST", "https://example.com"))
+        for payload in (
+            {"type": "model_proxy_error", "upstream": {"code": "invalid_model", "message": "Unknown model"}},
+            {"type": "model_proxy_error", "upstream": {"code": "proxy_error", "message": "Malformed JSON"}},
+            {"type": "invalid_request_error", "message": "Invalid parameter"},
+        ):
+            with self.subTest(payload=payload):
+                error = BadRequestError("Invalid request", response=response, body=payload)
+                request = Mock(side_effect=error)
+                with patch("infrastructure.react_agent.runner.sleep"), self.assertRaises(BadRequestError):
+                    request_with_retries(request, 300, [])
+                self.assertEqual(request.call_count, 1)
 
     def test_dynamic_loop_extends_when_files_changed(self):
         _, report = self.run_agent([

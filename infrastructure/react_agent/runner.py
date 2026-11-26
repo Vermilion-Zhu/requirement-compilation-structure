@@ -28,6 +28,21 @@ from infrastructure.utils.presentation.model_io import model_display
 from infrastructure.utils.processes import capture_process, npm_command, start_process, stop_process
 
 
+def proxy_wrapped_connection_reset(error: Exception) -> bool:
+    """Identify the upstream transport reset that the model proxy reports as HTTP 400."""
+    if getattr(error, "status_code", None) != 400:
+        return False
+    body = getattr(error, "body", None)
+    payload = body.get("error", body) if isinstance(body, dict) else None
+    if not isinstance(payload, dict) or payload.get("type") != "model_proxy_error":
+        return False
+    upstream = payload.get("upstream")
+    if not isinstance(upstream, dict) or upstream.get("code") != "proxy_error":
+        return False
+    message = upstream.get("message")
+    return isinstance(message, str) and "connection reset by peer" in message.casefold()
+
+
 def request_with_retries(request, timeout, events):
     started = monotonic()
     for attempt in range(3):
@@ -37,10 +52,13 @@ def request_with_retries(request, timeout, events):
         except Exception as error:
             cause = error
             transient = False
+            proxy_reset = False
             status = None
             while cause is not None:
                 status = getattr(cause, "status_code", None)
-                transient = isinstance(cause, APIConnectionError) or status in {408, 409, 429} or (isinstance(status, int) and status >= 500)
+                proxy_reset = proxy_wrapped_connection_reset(cause)
+                transient = (isinstance(cause, APIConnectionError) or status in {408, 409, 429}
+                             or (isinstance(status, int) and status >= 500) or proxy_reset)
                 if transient or cause.__cause__ is None:
                     break
                 cause = cause.__cause__
@@ -56,7 +74,8 @@ def request_with_retries(request, timeout, events):
             if delay >= timeout - (monotonic() - started):
                 raise
             events.append({"attempt": attempt + 1, "error_type": type(cause).__name__,
-                           "status_code": status, "backoff_seconds": delay})
+                           "status_code": status, "backoff_seconds": delay,
+                           **({"reason": "proxy_connection_reset"} if proxy_reset else {})})
             sleep(delay)
 
 
