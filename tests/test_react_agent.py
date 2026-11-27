@@ -486,6 +486,37 @@ class ReactAgentTests(unittest.TestCase):
         self.assertEqual([check["mode"] for check in report["verification_schedule"]], ["sample", "full", "full"])
         self.assertTrue(report["behavior_verified"])
 
+    def test_diagnostics_without_application_changes_trigger_frozen_verification(self):
+        (self.input / "requirements.yaml").write_text("id: R\ndescription: Open the notes\n", encoding="utf-8")
+        directory = self.root / "acceptance"
+        plan = {"cases": [{"requirement_id": "R", "title": "Notes", "source": "requirements.yaml#/description",
+                          "steps": [{"op": "goto", "url": "/"},
+                                    {"op": "expect", "check": "visible", "target": {"text": "Notes"}}]}]}
+        case, = compile_plan(self.input, directory, plan)["cases"]
+        cli = self.root / "node_modules/@playwright/test/cli.js"
+        cli.parent.mkdir(parents=True)
+        cli.write_text("// stub", encoding="utf-8")
+        suite = BrowserSuite(directory, cli)
+        failure = {"passed": False, "acceptance": {"kind": "ASSERTION_FAILURE",
+            "cases": [{**case, "status": "FAILED", "errors": [{"message": "Missing heading"}]}],
+            "requirements": {"R": {"status": "FAILED"}}}}
+        final = {"passed": True, "acceptance": {"kind": "ACCEPTANCE_PASSED",
+            "cases": [{**case, "status": "PASSED"}], "requirements": {"R": {"status": "PASSED"}}}}
+        verify = {"actions": [{"tool": "verify"}]}
+        probes = [{"actions": [{"tool": "write", "path": f"scripts/probe{n}.mjs", "content": f"// Probe {n}"},
+                              {"tool": "run", "argv": ["node", f"scripts/probe{n}.mjs"]}]} for n in range(9)]
+        edit = {"actions": [{"tool": "write", "path": "frontend/src/notes.ts", "content": "export const notes = [];"}]}
+        replies = [*probes[:2], verify, *probes[2:6], edit, *probes[4:]]
+        with (patch("infrastructure.react_agent.runner.startup_check", side_effect=[failure, copy.deepcopy(final), final]) as check,
+              patch("infrastructure.react_agent.tools.capture_process",
+                    return_value={"returncode": 1, "output": "Probe failed", "elapsed_seconds": 0.01})):
+            model, report = self.run_agent(replies, acceptance=suite, max_steps=20)
+        self.assertEqual([call.kwargs["selection"] for call in check.call_args_list],
+                         [None, [case["selection_tag"]], None])
+        self.assertEqual(len(model.requests), 13)
+        self.assertTrue(report["behavior_verified"])
+        self.assertEqual(report["automatic_verifications"], [{"step": 13, "diagnostic_rounds": 5}])
+
     def failed_named_record_check(self, field="book"):
         error = "locator.click: Timeout 10000ms exceeded.\nCall log:\n- waiting for " + field + " [" + str(uuid4()) + "]"
         return {"passed": False, "build": True, "health": True, "page": True, "acceptance": {

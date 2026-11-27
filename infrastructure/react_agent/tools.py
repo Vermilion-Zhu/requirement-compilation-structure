@@ -15,6 +15,8 @@ EXCLUDED = {"node_modules", ".git", ".arc", "dist", "__pycache__", ".venv"}
 BUILD_SNAPSHOT_EXCLUDED = EXCLUDED - {"dist"}
 BUILD_ARTIFACT_DIRS = {Path("frontend/dist"), Path("backend/dist")}
 BUILD_ENTRYPOINTS = {Path("frontend/dist/index.html"), Path("backend/dist/server.js")}
+IMPLEMENTATION_PATHS = ("frontend/src", "frontend/public", "frontend/index.html", "frontend/package.json",
+                        "frontend/vite.config.ts", "backend/src", "backend/package.json", "package.json")
 
 
 class Workspace:
@@ -60,6 +62,22 @@ class Workspace:
         except (OSError, ValueError, KeyError, TypeError):
             return None
         return inputs.hexdigest(), outputs.hexdigest() if entrypoints == BUILD_ENTRYPOINTS else None
+
+    def implementation_fingerprint(self) -> str | None:
+        """Track shipping sources and entry files without counting scratch probes as repairs."""
+        digest = sha256()
+        try:
+            for name in IMPLEMENTATION_PATHS:
+                root = self.path(name)
+                paths = sorted(root.rglob("*")) if root.is_dir() else [root]
+                for path in paths:
+                    if path.is_file() and not path.is_symlink():
+                        with path.open("rb") as stream:
+                            content = file_digest(stream, "sha256").digest()
+                        digest.update(path.relative_to(self.output).as_posix().encode() + b"\0" + content)
+        except (OSError, ValueError):
+            return None
+        return digest.hexdigest()
 
     def path(self, name: str, *, write=False) -> Path:
         relative = Path(name)

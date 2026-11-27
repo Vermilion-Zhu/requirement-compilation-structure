@@ -28,6 +28,9 @@ from infrastructure.utils.presentation.model_io import model_display
 from infrastructure.utils.processes import capture_process, npm_command, start_process, stop_process
 
 
+DIAGNOSTIC_ROUND_LIMIT = 5
+
+
 def proxy_wrapped_connection_reset(error: Exception) -> bool:
     """Identify the upstream transport reset that the model proxy reports as HTTP 400."""
     if getattr(error, "status_code", None) != 400:
@@ -176,6 +179,8 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
     last_failure = None
     repeated_verifications = 0
     full_failure_revision = None
+    diagnostic_source = None
+    diagnostic_rounds = 0
     schedule = None
     if checker is None and isinstance(acceptance, BrowserSuite) and acceptance.selectable_cases:
         schedule = AcceptanceSchedule(acceptance.selectable_cases)
@@ -253,6 +258,27 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
     def record(event):
         with trajectory.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(event, ensure_ascii=False) + "\n")
+
+    def actions_with_verification(actions, observations, step):
+        """Return to frozen evidence when the agent keeps probing after an assertion failure."""
+        nonlocal diagnostic_source, diagnostic_rounds
+        yield from ((action, False) for action in actions)
+        if (diagnostic_source is None or report["status"] != "RUNNING" or not observations
+                or any(obs["tool"] in {"verify", "finish"} and "passed" in obs["result"] for obs in observations)
+                or monotonic() >= deadline):
+            return
+        current_source = workspace.implementation_fingerprint()
+        if current_source != diagnostic_source:
+            diagnostic_source, diagnostic_rounds = current_source, 0
+            return
+        diagnostic_rounds += 1
+        if diagnostic_rounds >= DIAGNOSTIC_ROUND_LIMIT:
+            event = {"step": step, "diagnostic_rounds": diagnostic_rounds}
+            report.setdefault("automatic_verifications", []).append(event)
+            record({"automatic_verification": event})
+            print(f"[VERIFY] Controller rechecking after {diagnostic_rounds} rounds without implementation changes.",
+                  flush=True)
+            yield {"tool": "verify", "summary": "Controller recheck after diagnostics"}, True
 
     def scheduled_check(step, reuse):
         """Advance through green focused checks without asking the model to verify again."""
@@ -347,7 +373,7 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                 observations.append({"tool": "invalid", "result": {
                     "error": "Use verify once as the last action, or finish as the only action"}})
                 actions = []
-            for action in actions:
+            for action, automatic in actions_with_verification(actions, observations, step):
                 remaining = deadline-monotonic()
                 if remaining <= 0:
                     break
@@ -356,8 +382,8 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                     if not isinstance(action, dict):
                         raise ValueError("Each action must be an object")
                     if action.get("tool") in {"verify", "finish"}:
-                        if any("error" in obs["result"] or obs["result"].get("returncode", 0) != 0
-                               for obs in observations):
+                        if not automatic and any("error" in obs["result"] or obs["result"].get("returncode", 0) != 0
+                                                 for obs in observations):
                             raise ValueError("Skipped verification because a preceding action failed")
                         if checker:
                             result = checker(output, remaining)
@@ -375,6 +401,10 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                                 report["build_reuse_count"] = report.get("build_reuse_count", 0) + int(reuse)
                         report["checks"] = result
                         evidence = result.get("acceptance", {})
+                        if schedule is not None:
+                            diagnostic_rounds = 0
+                            diagnostic_source = (workspace.implementation_fingerprint()
+                                                 if evidence.get("kind") == "ASSERTION_FAILURE" else None)
                         if evidence:
                             for rid in report["requirements"]:
                                 report["requirements"][rid] = evidence.get("requirements", {}).get(rid, {"status": "UNVERIFIED"})
@@ -422,7 +452,11 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                 except (ValueError, OSError, KeyError, TypeError, RuntimeError, subprocess.TimeoutExpired) as error:
                     result = {"error": str(error)}
                 report["tool_seconds"] += monotonic()-before
-                observations.append({"tool": action.get("tool") if isinstance(action, dict) else None, "result": result})
+                observation = {"tool": action.get("tool") if isinstance(action, dict) else None, "result": result}
+                if automatic:
+                    diagnostic_rounds = 0
+                    observation["origin"] = "controller"
+                observations.append(observation)
                 if report["status"] != "RUNNING":
                     break
             record({"step": step, "observations": observations})
