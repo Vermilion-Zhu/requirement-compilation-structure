@@ -109,9 +109,18 @@ landmarks use accessible names; their names alone do not require separate visibl
 """
 
 
+def playwright_role(role: str) -> str:
+    """Use the spelling recognized for images by the pinned Playwright runner."""
+    return "img" if role == "image" else role
+
+
 def resolve_names(raw: dict, contracts: dict, resolutions: dict) -> dict:
     """Ground explicit name overrides before the fixed test backend applies defaults."""
     declarations = {item["id"]: deepcopy(item) for item in contracts["ui_declarations"]}
+    for declaration in declarations.values():
+        declaration["role"] = playwright_role(declaration["role"])
+        if alternatives := declaration.get("role_alternatives"):
+            declaration["role_alternatives"] = list(dict.fromkeys(map(playwright_role, alternatives)))
     owners = {item["id"]: item["source"] for item in contracts["contracts"]}
     if not isinstance(resolutions, dict):
         raise ValueError("Name resolutions must be a mapping")
@@ -167,6 +176,8 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
         if "bindings" in value and "declaration" not in value:
             raise ValueError("Template bindings require a declaration target")
         role, label = value.get("role"), value.get("name")
+        if isinstance(role, str):
+            value["role"] = role = playwright_role(role)
         if isinstance(role, str) and isinstance(label, str):
             candidates = literals.get((rid, role, label), [])
             if len(candidates) == 1:
@@ -178,7 +189,7 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                                              parent.get("default_accessible_name", parent["label"]))
                     while isinstance(scope, dict):
                         if (scope.get("declaration") == parent["id"]
-                                or (scope.get("role"), scope.get("name")) == (parent["role"], parent_name)):
+                                or (playwright_role(scope.get("role")), scope.get("name")) == (parent["role"], parent_name)):
                             break
                         scope = scope.get("within")
                     else:

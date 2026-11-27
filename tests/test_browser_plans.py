@@ -38,6 +38,55 @@ description: 'Click Save to show "Saved"(role=status) with "Undo"(role=button). 
                 {"op": "expect", "target": {"text": "Undone"}, "check": "visible"},
             ]}]}
 
+    def test_image_alias_uses_the_pinned_playwright_role_in_targets_and_declarations(self):
+        (self.input / "requirements.yaml").write_text(
+            'id: R\ndescription: The "Company logo"(role=image) is visible.\n', encoding="utf-8")
+        raw, contracts = compile_requirements(self.input)
+        plan = {"cases": [{"requirement_id": "R", "title": "Logo",
+            "source": "requirements.yaml#/description", "steps": [
+                {"op": "goto", "url": "/"},
+                {"op": "expect", "check": "visible", "target": {"role": "image", "name": "Company logo"}},
+                {"op": "expect", "check": "visible", "target": {"declaration": "UI-1"}},
+            ]}]}
+        [case] = validate_plan(raw, contracts, plan)
+        self.assertEqual(case["steps"][1]["target"], {"role": "img", "name": "Company logo"})
+        self.assertEqual(resolve_names(raw, contracts, {})["UI-1"]["role"], "img")
+        self.assertEqual(contracts["ui_declarations"][0]["role"], "image")
+        self.assertEqual(plan["cases"][0]["steps"][1]["target"]["role"], "image")
+
+    @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
+    def test_compiled_image_alias_keeps_the_accessible_name_assertion(self):
+        directory = self.root / "image-suite"
+        plan = {"cases": [{"requirement_id": "R", "title": name, "source": "requirements.yaml#/description",
+                          "steps": [{"op": "goto", "url": "/"},
+                                    {"op": "expect", "check": "visible",
+                                     "target": {"role": "image", "name": name}}]}
+                         for name in ("Public logo", "Wrong logo")]}
+        compile_plan(self.input, directory, plan)
+        suite = BrowserSuite(directory, Path(os.environ["REACT_PLAYWRIGHT_CLI"]),
+                             channel=os.environ.get("REACT_BROWSER_CHANNEL"), max_failures=0)
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b'<img alt="Public logo" width="40" height="20">')
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                result = suite(f"http://127.0.0.1:{server.server_port}", self.root / "image-results", 120)
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+        self.assertEqual({case["title"]: case["status"] for case in result["cases"]},
+                         {"R / Public logo": "PASSED", "R / Wrong logo": "FAILED"})
+
     def record_step(self):
         return {"op": "expect", "check": "record_keys", "target": {"role": "region", "name": "Results"},
                 "key": "Reference", "comparison": "ordered", "value": ["Item A", "Item B"]}
