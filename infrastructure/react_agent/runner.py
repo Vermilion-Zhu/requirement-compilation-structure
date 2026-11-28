@@ -186,6 +186,9 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
     diagnostic_source = None
     diagnostic_case = None
     diagnostic_rounds = 0
+    verified_source = None
+    verified_cases = {}
+    trial = None
     schedule = None
     if checker is None and isinstance(acceptance, BrowserSuite) and acceptance.selectable_cases:
         schedule = AcceptanceSchedule(acceptance.selectable_cases)
@@ -270,6 +273,98 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
         with trajectory.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(event, ensure_ascii=False) + "\n")
 
+    def prepare_trial(repair, actions):
+        if not repair or not any(isinstance(action, dict) and action.get("tool") in {"write", "replace", "run"}
+                                 for action in actions):
+            return None
+        tag = repair["selection_tag"]
+        baseline = verified_cases.get(tag)
+        if baseline is None or verified_source is None or workspace.implementation_fingerprint() != verified_source:
+            return None
+        case, result = baseline
+        target = schedule.cases[tag]
+        location = case.get("plan_failure") or {}
+        step_number = (location.get("step") or {}).get("number")
+        if (case.get("status") != "FAILED" or location.get("source") != target["source"]
+                or not isinstance(step_number, int) or not 1 <= step_number <= target["step_count"]):
+            return None
+        branch = target["scenario_id"].partition("#")[2].split("/")[:3]
+        guards = [key for key, (item, _) in verified_cases.items()
+                  if item.get("status") == "PASSED" and (
+                      schedule.cases[key]["requirement_id"] == target["requirement_id"]
+                      or schedule.cases[key]["scenario_id"].partition("#")[2].split("/")[:3] == branch)][:2]
+        try:
+            checkpoint = workspace.repair_checkpoint()
+        except (OSError, ValueError) as error:
+            print(f"[REPAIR] Checkpoint unavailable: {error}", flush=True)
+            return None
+        return {"tag": tag, "guards": guards, "baseline": result, "failure": location,
+                "source": verified_source, "checkpoint": checkpoint, "revision": workspace.revision}
+
+    def restore_trial():
+        if trial is None or trial.get("settled"):
+            return
+        try:
+            workspace.restore_repair(trial["checkpoint"])
+        except (OSError, ValueError, RuntimeError) as error:
+            report.update(status="REPAIR_RESTORE_FAILED", repair_restore_error=str(error))
+            raise
+        workspace.revision = trial["revision"]
+        trial["settled"] = True
+
+    def judge_trial(step, result):
+        evidence = result.get("acceptance", {})
+        observed = {case.get("selection_tag"): case for case in evidence.get("cases", [])}
+        target = observed.get(trial["tag"], {})
+        location = target.get("plan_failure") or {}
+        before = trial["failure"]["step"]["number"]
+        after = (location.get("step") or {}).get("number")
+        guards_ok = all(observed.get(tag, {}).get("status") == "PASSED" for tag in trial["guards"])
+        outcome = "rolled_back"
+        if guards_ok and result.get("passed") and target.get("status") == "PASSED":
+            outcome = "accepted"
+        elif (guards_ok and evidence.get("kind") == "ASSERTION_FAILURE"
+              and target.get("status") == "FAILED" and isinstance(after, int) and after > before
+              and location.get("source") == trial["failure"]["source"]):
+            outcome = "progress"
+        current = workspace.repair_checkpoint()
+        changed = {}
+        for path in sorted(current.keys() | trial["checkpoint"].keys()):
+            old, new = trial["checkpoint"].get(path), current.get(path)
+            if old == new or "dist" in path.parts:
+                continue
+            changed[path.as_posix()] = {
+                key: sha256(entry[1]).hexdigest() if entry and entry[1] is not None else None
+                for key, entry in (("before_sha256", old), ("after_sha256", new))
+            }
+        event = {"step": step, "case": schedule.cases[trial["tag"]]["title"], "selection_tag": trial["tag"],
+                 "outcome": outcome, "before_step": before, "after_step": after, "changed_files": changed,
+                 "target_status": target.get("status"), "guards": {tag: observed.get(tag, {}).get("status")
+                                                                  for tag in trial["guards"]},
+                 "result": evidence.get("kind", result.get("stage"))}
+        if outcome == "rolled_back":
+            restore_trial()
+            probe = verification_feedback(result)
+            event["candidate_feedback"] = probe.get("first_failure") or probe.get("diagnostics")
+        else:
+            trial["settled"] = True
+        report.setdefault("repair_trials", []).append(event)
+        record({"repair_trial": event})
+        print(f"[REPAIR] {outcome} | {event['case']}", flush=True)
+        return event
+
+    def remember_cases(evidence, result):
+        nonlocal verified_source
+        if evidence.get("kind") not in {"ACCEPTANCE_PASSED", "ASSERTION_FAILURE"}:
+            return
+        source = workspace.implementation_fingerprint()
+        if source != verified_source:
+            verified_source = source
+            verified_cases.clear()
+        for case in evidence.get("cases", []):
+            if case.get("selection_tag") in schedule.cases and case.get("status") in {"PASSED", "FAILED"}:
+                verified_cases[case["selection_tag"]] = (case, result)
+
     def actions_with_verification(actions, observations, step, repair):
         """Return to frozen evidence when the agent keeps probing after an assertion failure."""
         nonlocal diagnostic_source, diagnostic_rounds
@@ -277,6 +372,9 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
         if (report["status"] != "RUNNING" or not observations
                 or any(obs["tool"] in {"verify", "finish"} and "passed" in obs["result"] for obs in observations)
                 or monotonic() >= deadline):
+            return
+        if trial is not None and workspace.implementation_fingerprint() != trial["source"]:
+            yield {"tool": "verify", "summary": "Controller check of repair changes"}, True
             return
         if repair and repair["round"] == repair["limit"]:
             print(f"[VERIFY] Repair budget used for {repair['case']}; continuing frozen checks.", flush=True)
@@ -300,9 +398,13 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
 
     def scheduled_check(step, reuse, failed_case=None):
         """Advance through green focused checks without asking the model to verify again."""
+        last_trial = None
         while True:
-            mode, tags = schedule.choose() if step < hard_step_limit else ("full", None)
-            replay = mode == "targeted" and failed_case in tags
+            checking_trial = (trial is not None and not trial.get("settled")
+                              and workspace.implementation_fingerprint() != trial["source"])
+            mode, tags = (("targeted", [trial["tag"], *trial["guards"]]) if checking_trial else
+                          schedule.choose() if step < hard_step_limit else ("full", None))
+            replay = not checking_trial and mode == "targeted" and failed_case in tags
             if replay:
                 tags = [failed_case]
             failed_case = None
@@ -314,7 +416,10 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
             options = {"exhaustive": True} if exhaustive else {}
             result = startup_check(output, remaining, acceptance=acceptance, reuse_build=reuse, selection=tags, **options)
             evidence = result.get("acceptance", {})
-            schedule.observe(evidence)
+            if checking_trial:
+                last_trial = judge_trial(step, result)
+            rejected = checking_trial and last_trial["outcome"] == "rolled_back"
+            schedule.observe(evidence, retain=not rejected)
             selection = {"mode": mode, **evidence.get("selection", {}), "deferred": len(schedule.deferred())}
             if exhaustive:
                 selection["exhaustive"] = True
@@ -330,6 +435,15 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
             replay_note = f" | frozen replay: {schedule.cases[tags[0]]['title']}" if replay else ""
             print(f"[VERIFY] {mode} | {selection.get('executed', 0)}/{selection.get('selected', 0)} executed"
                   f" | {selection['deferred']} deferred | {event['browser_seconds']:.1f}s browser{replay_note}", flush=True)
+            if rejected and evidence.get("kind") != "TEST_SUITE_CHANGED":
+                if schedule.exhausted(trial["tag"]):
+                    reuse = False
+                    continue
+                return {**trial["baseline"], "repair_trial": last_trial}
+            if last_trial:
+                result["repair_trial"] = last_trial
+            if not rejected:
+                remember_cases(evidence, result)
             failed_tags = [case.get("selection_tag") for case in evidence.get("cases", [])
                            if case.get("status") == "FAILED"]
             exhausted_failures = (evidence.get("kind") == "ASSERTION_FAILURE" and bool(failed_tags)
@@ -413,6 +527,7 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                 observations.append({"tool": "invalid", "result": {
                     "error": "Use verify once as the last action, or finish as the only action"}})
                 actions = []
+            trial = prepare_trial(repair, actions)
             for action, automatic in actions_with_verification(actions, observations, step, repair):
                 remaining = deadline-monotonic()
                 if remaining <= 0:
@@ -505,6 +620,10 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                 observations.append(observation)
                 if report["status"] != "RUNNING":
                     break
+            if trial is not None and not trial.get("settled"):
+                if workspace.implementation_fingerprint() != trial["source"]:
+                    restore_trial()
+                trial = None
             record({"step": step, "observations": observations})
             model_observations = []
             for observation in observations:
@@ -556,6 +675,11 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
         report.update(status="INTERRUPTED" if isinstance(error, KeyboardInterrupt) else "FAILED", error=str(error))
         raise
     finally:
+        if trial is not None and not trial.get("settled") and workspace.implementation_fingerprint() != trial["source"]:
+            try:
+                restore_trial()
+            except (OSError, ValueError, RuntimeError):
+                pass
         events = getattr(model, "transport_events", None)
         if isinstance(events, list):
             report["transport_retries"] = [*report.get("transport_retries", []), *events]

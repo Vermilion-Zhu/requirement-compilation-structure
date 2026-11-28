@@ -98,6 +98,10 @@ def record_failure_details(headline: str) -> dict | None:
 def verification_feedback(result: dict, *, deferred_tags=()) -> dict:
     """Summarize case inventory while keeping failure evidence available inline."""
     feedback = {"passed": bool(result.get("passed"))}
+    if "repair_trial" in result:
+        trial = result["repair_trial"]
+        feedback["repair_trial"] = {key: value for key, value in trial.items() if key != "changed_files"}
+        feedback["repair_trial"]["changed_paths"] = list(trial["changed_files"])[:12]
     acceptance = result.get("acceptance")
     if not acceptance:
         stage = result.get("stage") or ("build" if isinstance(result.get("build"), str) else "startup")

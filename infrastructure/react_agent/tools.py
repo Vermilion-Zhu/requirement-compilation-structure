@@ -8,15 +8,15 @@ import subprocess
 
 from infrastructure.shared.project.initialize import DEFAULT_STACK, STACKS
 from infrastructure.utils.processes import capture_process, npm_command
-from infrastructure.utils.files import normalize_newlines, read_source, save_text
+from infrastructure.utils.files import normalize_newlines, read_source, save_bytes, save_text
 
 
 EXCLUDED = {"node_modules", ".git", ".arc", "dist", "__pycache__", ".venv"}
 BUILD_SNAPSHOT_EXCLUDED = EXCLUDED - {"dist"}
 BUILD_ARTIFACT_DIRS = {Path("frontend/dist"), Path("backend/dist")}
 BUILD_ENTRYPOINTS = {Path("frontend/dist/index.html"), Path("backend/dist/server.js")}
-IMPLEMENTATION_PATHS = ("frontend/src", "frontend/public", "frontend/index.html", "frontend/package.json",
-                        "frontend/vite.config.ts", "backend/src", "backend/package.json", "package.json")
+IMPLEMENTATION_PATHS = ("frontend", "backend", "package.json", "package-lock.json", "deploy.sh", "tsconfig.json")
+APPLICATION_DATA_SUFFIXES = {".db", ".sqlite", ".sqlite3", ".db-wal", ".db-shm", ".log"}
 
 
 class Workspace:
@@ -63,21 +63,69 @@ class Workspace:
             return None
         return inputs.hexdigest(), outputs.hexdigest() if entrypoints == BUILD_ENTRYPOINTS else None
 
+    def application_entries(self, *, build=False):
+        """Walk generated application paths without following filesystem links."""
+        pending = [Path(name) for name in IMPLEMENTATION_PATHS]
+        while pending:
+            relative = pending.pop()
+            path = self.output / relative
+            if (relative.name in (BUILD_SNAPSHOT_EXCLUDED if build else EXCLUDED)
+                    or relative.name.startswith(".env")
+                    or relative.is_relative_to(Path("backend/data"))
+                    or relative.suffix in APPLICATION_DATA_SUFFIXES):
+                continue
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            reparse = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            if stat.S_ISLNK(info.st_mode) or reparse:
+                raise ValueError(f"Cannot checkpoint linked application path: {relative}")
+            if stat.S_ISDIR(info.st_mode):
+                pending.extend(sorted(child.relative_to(self.output) for child in path.iterdir()))
+            elif not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"Cannot checkpoint special application path: {relative}")
+            yield relative, info.st_mode
+
     def implementation_fingerprint(self) -> str | None:
-        """Track shipping sources and entry files without counting scratch probes as repairs."""
+        """Identify shipping sources separately from build output and scratch probes."""
         digest = sha256()
         try:
-            for name in IMPLEMENTATION_PATHS:
-                root = self.path(name)
-                paths = sorted(root.rglob("*")) if root.is_dir() else [root]
-                for path in paths:
-                    if path.is_file() and not path.is_symlink():
-                        with path.open("rb") as stream:
-                            content = file_digest(stream, "sha256").digest()
-                        digest.update(path.relative_to(self.output).as_posix().encode() + b"\0" + content)
+            for relative, mode in sorted(self.application_entries()):
+                if stat.S_ISREG(mode):
+                    with (self.output / relative).open("rb") as stream:
+                        content = file_digest(stream, "sha256").digest()
+                    digest.update(relative.as_posix().encode() + b"\0" + str(stat.S_IMODE(mode)).encode()
+                                  + b"\0" + content)
         except (OSError, ValueError):
             return None
         return digest.hexdigest()
+
+    def repair_checkpoint(self) -> dict:
+        return {relative: (mode, None if stat.S_ISDIR(mode) else (self.output / relative).read_bytes())
+                for relative, mode in self.application_entries(build=True)}
+
+    def restore_repair(self, checkpoint: dict) -> None:
+        current = self.repair_checkpoint()
+        for relative in sorted(current, key=lambda path: len(path.parts), reverse=True):
+            if relative not in checkpoint or stat.S_IFMT(current[relative][0]) != stat.S_IFMT(checkpoint[relative][0]):
+                path = self.output / relative
+                if stat.S_ISDIR(current[relative][0]):
+                    path.rmdir()
+                else:
+                    path.unlink()
+        for relative in sorted(checkpoint, key=lambda path: len(path.parts)):
+            mode, content = checkpoint[relative]
+            if current.get(relative) == (mode, content):
+                continue
+            path = self.output / relative
+            if content is None:
+                path.mkdir(exist_ok=True)
+            else:
+                save_bytes(path, content)
+            path.chmod(stat.S_IMODE(mode))
+        if self.repair_checkpoint() != checkpoint:
+            raise RuntimeError("Generated application did not match its repair checkpoint after restore")
 
     def path(self, name: str, *, write=False) -> Path:
         relative = Path(name)

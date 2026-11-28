@@ -1,11 +1,14 @@
 """Offline contracts for the lightweight conversation and its real file/process tools."""
 
 import copy
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Thread
 import unittest
 from uuid import uuid4
 from unittest.mock import Mock, patch
@@ -597,6 +600,140 @@ class ReactAgentTests(unittest.TestCase):
                   (self.output / ".arc/react-trajectory.jsonl").read_text(encoding="utf-8").splitlines()]
         self.assertEqual([event["repair_attempt"]["round"] for event in events if "repair_attempt" in event],
                          list(range(1, 7)))
+
+    def test_case_repair_keeps_only_evidence_backed_changes_and_restores_build(self):
+        (self.input / "requirements.yaml").write_text("id: R\ndescription: Open the notes\n", encoding="utf-8")
+        directory = self.root / "acceptance"
+        plan = {"cases": [{"requirement_id": "R", "title": title, "source": "requirements.yaml#/description",
+                          "steps": [{"op": "goto", "url": "/"},
+                                    {"op": "expect", "check": "visible", "target": {"text": title}},
+                                    {"op": "expect", "check": "visible", "target": {"text": "Ready"}}]}
+                         for title in ("Target", "Shared view")]}
+        target, guard = compile_plan(self.input, directory, plan)["cases"]
+        cli = self.root / "node_modules/@playwright/test/cli.js"
+        cli.parent.mkdir(parents=True)
+        cli.write_text("// stub", encoding="utf-8")
+        suite = BrowserSuite(directory, cli)
+        entry = self.output / "frontend/src/notes.ts"
+        artifact = self.output / "backend/dist/server.js"
+        extra = self.output / "frontend/src/experiment.ts"
+        failed = {**target, "status": "FAILED",
+                  "plan_failure": {"source": target["source"], "step": {"number": 2, "op": "expect"}},
+                  "errors": [{"message": "Target missing"}]}
+        target_pass, guard_pass = ({**case, "status": "PASSED"} for case in (target, guard))
+        checks = []
+
+        def check(*_, selection=None, **options):
+            checks.append(selection)
+            if len(checks) == 1:
+                self.assertEqual(entry.read_text(), "baseline")
+                artifact.parent.mkdir(parents=True)
+                artifact.write_text("baseline build")
+                cases = [failed, guard_pass]
+            elif len(checks) == 2:
+                self.assertEqual(entry.read_text(), "bad patch")
+                self.assertTrue(extra.is_file())
+                artifact.write_text("bad build")
+                cases = [failed, guard_pass]
+            elif len(checks) == 3:
+                self.assertEqual(entry.read_text(), "regressing patch")
+                self.assertFalse(extra.exists())
+                self.assertEqual(artifact.read_text(), "baseline build")
+                cases = [target_pass, {**guard, "status": "FAILED", "errors": [{"message": "Guard failed"}]}]
+            elif len(checks) == 4:
+                self.assertEqual(entry.read_text(), "build failure")
+                artifact.write_text("failed build")
+                return {"passed": False, "stage": "build", "build": "TypeScript error"}
+            elif len(checks) == 5:
+                self.assertEqual(entry.read_text(), "progress patch")
+                self.assertEqual(artifact.read_text(), "baseline build")
+                artifact.write_text("progress build")
+                later = {**failed, "plan_failure": {"source": target["source"], "step": {"number": 3}}}
+                cases = [later, guard_pass]
+            else:
+                self.assertEqual(entry.read_text(), "good patch")
+                self.assertFalse(extra.exists())
+                self.assertEqual(artifact.read_text(), "progress build")
+                cases = [target_pass, guard_pass]
+            passed = all(case["status"] == "PASSED" for case in cases)
+            return {"passed": passed, "build": True, "health": True, "page": True,
+                    "acceptance": {"kind": "ACCEPTANCE_PASSED" if passed else "ASSERTION_FAILURE",
+                                   "cases": cases, "requirements": {"R": {"status": "PASSED" if passed else "FAILED"}}}}
+
+        def edit(value):
+            return {"tool": "write", "path": "frontend/src/notes.ts", "content": value}
+
+        replies = [{"actions": [edit("baseline"), {"tool": "verify"}]},
+                   {"actions": [edit("bad patch"), {"tool": "write", "path": "frontend/src/experiment.ts", "content": ""}]},
+                   {"actions": [edit("regressing patch")]}, {"actions": [edit("build failure")]},
+                   {"actions": [edit("progress patch")]}, {"actions": [edit("good patch")]},
+                   {"actions": [{"tool": "verify"}]}]
+        with patch("infrastructure.react_agent.runner.startup_check", side_effect=check):
+            model, report = self.run_agent(replies, acceptance=suite, max_steps=8)
+        selected = [target["selection_tag"], guard["selection_tag"]]
+        self.assertEqual(checks, [None, *([selected] * 5), None])
+        trials = report["repair_trials"]
+        self.assertEqual([attempt["outcome"] for attempt in trials], ["rolled_back"] * 3 + ["progress", "accepted"])
+        self.assertEqual(trials[1]["target_status"], "PASSED")
+        self.assertEqual(trials[1]["guards"][guard["selection_tag"]], "FAILED")
+        self.assertEqual(trials[2]["result"], "build")
+        self.assertEqual(report["case_repairs"][target["selection_tag"]]["repair_rounds"], 5)
+        self.assertEqual(report["case_repairs"][target["selection_tag"]]["failed_checks"], 3)
+        self.assertEqual(len(model.requests), 6)
+        self.assertIn("rolled_back", model.requests[2][-1]["content"])
+        self.assertTrue(report["behavior_verified"])
+
+    @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
+    def test_browser_repair_trial_restores_a_view_after_a_real_guard_regression(self):
+        (self.input / "requirements.yaml").write_text("id: R\ndescription: Show two headings\n", encoding="utf-8")
+        directory = self.root / "acceptance"
+        plan = {"cases": [{"requirement_id": "R", "title": title, "source": "requirements.yaml#/description",
+                          "steps": [{"op": "goto", "url": "/"},
+                                    {"op": "expect", "check": "visible",
+                                     "target": {"role": "heading", "name": title}}]}
+                         for title in ("Shared view", "Target")]}
+        compile_plan(self.input, directory, plan)
+        suite = BrowserSuite(directory, Path(os.environ["REACT_PLAYWRIGHT_CLI"]),
+                             channel=os.environ.get("REACT_BROWSER_CHANNEL"))
+        page = self.output / "frontend/index.html"
+        baseline = "<h1>Shared view</h1>"
+        good = baseline + "<h2>Target</h2>"
+        served = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(page.read_bytes())
+
+            def log_message(self, *_):
+                pass
+
+        def edit(value):
+            return {"tool": "write", "path": "frontend/index.html", "content": value}
+
+        def check(_root, _timeout, *, selection=None, **_):
+            served.append(page.read_text())
+            outcome = suite(f"http://127.0.0.1:{server.server_port}", self.root / f"browser-{len(served)}", 60,
+                            selection=selection)
+            return {"passed": outcome["passed"], "build": True, "health": True, "page": True, "acceptance": outcome}
+
+        replies = [{"actions": [edit(baseline), {"tool": "verify"}]}, {"actions": [edit("<h1>Target</h1>")]},
+                   {"actions": [{"tool": "read", "path": "frontend/index.html"}, edit(good)]}]
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with patch("infrastructure.react_agent.runner.startup_check", side_effect=check):
+                    model, report = self.run_agent(replies, acceptance=suite, max_steps=8)
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+        self.assertEqual(served, [baseline, "<h1>Target</h1>", good, good])
+        self.assertEqual([trial["outcome"] for trial in report["repair_trials"]], ["rolled_back", "accepted"])
+        self.assertIn("Shared view", model.requests[2][-1]["content"])
+        self.assertTrue(report["behavior_verified"])
 
     def failed_named_record_check(self, field="book"):
         error = "locator.click: Timeout 10000ms exceeded.\nCall log:\n- waiting for " + field + " [" + str(uuid4()) + "]"

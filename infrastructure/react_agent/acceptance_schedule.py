@@ -49,12 +49,16 @@ class AcceptanceSchedule:
             return "untested", untested[:self.batch_size]
         return "full", None
 
-    def observe(self, evidence: dict) -> None:
+    def observe(self, evidence: dict, *, retain=True) -> None:
         if evidence.get("kind") not in {"ACCEPTANCE_PASSED", "ASSERTION_FAILURE"}:
             return
         for case in evidence.get("cases", []):
             tag, status = case.get("selection_tag"), case["status"]
             if tag not in self.cases or status not in {"PASSED", "FAILED"}:
+                continue
+            if not retain:
+                if status == "FAILED":
+                    self.case_history(tag)["failed_checks"] += 1
                 continue
             self.seen.add(tag)
             if status == "PASSED":
