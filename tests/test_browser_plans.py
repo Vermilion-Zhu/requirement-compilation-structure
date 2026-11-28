@@ -158,6 +158,144 @@ description: 'Click Save to show "Saved"(role=status) with "Undo"(role=button). 
         with self.assertRaisesRegex(ValueError, "Primary navigation.*Activity navigation"):
             validate_plan(raw, contracts, plan)
 
+    def test_annotated_controls_keep_the_owner_on_either_side_of_the_clause(self):
+        description = (
+            'Click "Open"(role=button) within "Report card"(role=region). '
+            'Show "Report detail"(role=region), with its introduction, numeric "Score"(role=status), '
+            'and "Edit"(role=button), "Share"(role=button). "Footer"(role=region) remains visible.'
+        )
+        (self.input / "requirements.yaml").write_text(yaml.safe_dump({"id": "R", "description": description}),
+                                                     encoding="utf-8")
+        raw, contracts = compile_requirements(self.input)
+        ui = {item["label"]: item for item in contracts["ui_declarations"]}
+        self.assertEqual(ui["Open"]["container"], ui["Report card"]["id"])
+        for name in ("Score", "Edit", "Share"):
+            self.assertEqual(ui[name]["container"], ui["Report detail"]["id"])
+        self.assertNotIn("container", ui["Footer"])
+        plan = self.plan()
+        plan["cases"][0]["steps"] = [
+            {"op": "goto", "url": "/"},
+            {"op": "click", "target": {"role": "button", "name": "Open"}},
+            {"op": "expect", "check": "visible", "target": {"declaration": ui["Edit"]["id"]}},
+        ]
+        [case] = validate_plan(raw, contracts, plan)
+        self.assertEqual(case["steps"][1]["target"], {"declaration": ui["Open"]["id"]})
+        plan["cases"][0]["steps"][2]["target"]["within"] = {
+            "declaration": ui["Report detail"]["id"], "within": {"role": "main"},
+        }
+        [case] = validate_plan(raw, contracts, plan)
+        self.assertEqual(case["steps"][2]["target"]["within"], plan["cases"][0]["steps"][2]["target"]["within"])
+
+    def test_a_reused_action_can_target_the_referencing_cases_own_record(self):
+        requirements = {"id": "ROOT", "children": [
+            {"id": "R", "description": 'Click "Open"(role=button) within "First record"(role=region).'},
+            {"id": "S", "description": 'Open "Second record"(role=region) with its own Open button.'},
+        ]}
+        (self.input / "requirements.yaml").write_text(yaml.safe_dump(requirements), encoding="utf-8")
+        raw, contracts = compile_requirements(self.input)
+        plan = self.plan()
+        case = plan["cases"][0]
+        target = {"declaration": "UI-1", "within": {"declaration": "UI-3"}}
+        case["steps"] = [{"op": "goto", "url": "/"}, {"op": "expect", "check": "visible", "target": target}]
+        case.update(requirement_id="S", source="requirements.yaml#/children/1")
+        [compiled] = validate_plan(raw, contracts, plan, require_coverage=False)
+        self.assertEqual(compiled["steps"][1]["target"], target)
+        case.update(requirement_id="R", source="requirements.yaml#/children/0")
+        with self.assertRaisesRegex(ValueError, "First record"):
+            validate_plan(raw, contracts, plan, require_coverage=False)
+
+    def view_scope_plan(self):
+        description = (
+            '"Report navigation"(role=navigation) offers "Summary"(role=button), '
+            'and "History"(role=button), marking the current item. '
+            '"Report content"(role=region) updates to the chosen view. '
+            '"Report history"(role=region) shows the prior total. '
+            '"Activity navigation"(role=navigation) offers "History"(role=button).'
+        )
+        (self.input / "requirements.yaml").write_text(yaml.safe_dump({"id": "R", "description": description}),
+                                                     encoding="utf-8")
+        _, contracts = compile_requirements(self.input)
+        ui = {item["label"]: item["id"] for item in contracts["ui_declarations"]}
+        plan = self.plan()
+        plan["cases"][0]["steps"] = [
+            {"op": "goto", "url": "/"},
+            {"op": "click", "target": {"declaration": ui["History"],
+                                       "within": {"declaration": ui["Report navigation"]}}},
+            {"op": "expect", "check": "contains_text", "target": {"declaration": ui["Report history"]},
+             "value": "Prior total"},
+        ]
+        return plan, ui
+
+    def test_a_named_view_container_is_checked_after_its_own_navigation(self):
+        plan, ui = self.view_scope_plan()
+        foreign = deepcopy(plan["cases"][0])
+        foreign["title"] = "Other navigation"
+        foreign["steps"][1]["target"]["within"] = {"declaration": ui["Activity navigation"]}
+        plan["cases"].append(foreign)
+        output = self.root / "view-suite"
+        report = compile_plan(self.input, output, plan)
+        self.assertEqual([case["step_count"] for case in report["cases"]], [4, 3])
+        spec = (output / "acceptance.spec.ts").read_text("utf-8")
+        self.assertIn('"scope_source": "requirements.yaml#/description"', spec)
+        self.assertLess(spec.index('"value": "Prior total"'), spec.index('"scope_source"'))
+
+    @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
+    def test_browser_preserves_scoped_actions_and_checks_the_view_after_it_loads(self):
+        plan, _ = self.view_scope_plan()
+        path = self.input / "requirements.yaml"
+        raw = yaml.safe_load(path.read_text("utf-8"))
+        raw["description"] += ' Click "Open"(role=button) within "Report card"(role=region).'
+        path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+        cases = [deepcopy(plan["cases"][0]) for _ in range(3)]
+        for case, mode in zip(cases, ("stable", "recreated", "missing")):
+            case["title"] = mode
+            case["steps"][0]["url"] = "/" + mode
+            case["steps"].insert(1, {"op": "click", "target": {"role": "button", "name": "Open"}})
+        plan["cases"] = cases
+        directory = self.root / "view-browser"
+        compile_plan(self.input, directory, plan)
+        suite = BrowserSuite(directory, Path(os.environ["REACT_PLAYWRIGHT_CLI"]),
+                             channel=os.environ.get("REACT_BROWSER_CHANNEL"), max_failures=0)
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                mode = self.path.removeprefix("/")
+                self.wfile.write(f"""
+<section aria-label="Report card"><button onclick="document.querySelector('nav').hidden = false">Open</button></section>
+<section aria-label="Other card"><button>Open</button></section>
+<nav aria-label="Report navigation" hidden><button id="history">History</button></nav>
+<section aria-label="Report content" id="view">Summary</section>
+<script>
+document.querySelector('#history').onclick = () => setTimeout(() => {{
+  const view = document.querySelector('#view');
+  const data = '<section aria-label="Report history">Prior total</section>';
+  if ({mode!r} === 'stable') view.innerHTML = data;
+  else if ({mode!r} === 'recreated') view.outerHTML = '<section aria-label="Report content">' + data + '</section>';
+  else view.outerHTML = data;
+}}, 250);
+</script>
+""".encode("utf-8"))
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                result = suite(f"http://127.0.0.1:{server.server_port}", self.root / "view-browser-results", 120)
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+        by_title = {case["title"]: case for case in result["cases"]}
+        self.assertEqual({name: case["status"] for name, case in by_title.items()},
+                         {"R / stable": "PASSED", "R / recreated": "PASSED", "R / missing": "FAILED"})
+        failure = by_title["R / missing"]["plan_failure"]["step"]
+        self.assertEqual(failure["scope_source"], "requirements.yaml#/description")
+
     def test_matching_explicit_owner_is_redundant_for_a_declaration(self):
         plan = self.plan()
         target = plan["cases"][0]["steps"][3]["target"]

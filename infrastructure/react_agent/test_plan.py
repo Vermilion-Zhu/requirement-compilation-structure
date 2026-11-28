@@ -66,6 +66,7 @@ removal, assert absence in the specified collection. Check unrelated views separ
 Declaration targets omit name. If a declaration already supplies container, omit within
 and let the backend apply that ownership. If it supplies container_options, select the
 intended original container with within. Use within for originally unspecified ownership.
+When a parent name repeats, include its source-defined outer scope in the within chain.
 To target an action inside one record in a declared collection, use the exact action
 role/name and nest the named record under that same collection in the within chain.
 Declaration templates such as {title} use the case variable named title.
@@ -298,12 +299,20 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                 parent = declarations[owner]
                 name = declared_name(parent)
                 scope = value["within"]
-                if scope == {"declaration": owner} or (
-                        not parent.get("template") and scope == {"role": parent["role"], "name": name}):
-                    del value["within"]
-                else:
+                direct_scope = ({key: item for key, item in scope.items() if key != "within"}
+                                if isinstance(scope, dict) else {})
+                same_owner = direct_scope == {"declaration": owner} or (
+                    not parent.get("template") and direct_scope == {"role": parent["role"], "name": name})
+                scope_key = scope_identity(scope)
+                reused_for_another_record = (
+                    declaration["requirement_id"] != rid and parent["role"] in {"region", "row", "listitem"}
+                    and scope_key
+                    and scope_key[0] == parent["role"] and bool(scope_key[1]))
+                if not same_owner and not reused_for_another_record:
                     raise ValueError(f"Declared names and ownership come from the compiled contract: "
                                      f"use the declared container {name!r} ({owner}) for {declaration['label']!r}.")
+                if same_owner and "within" not in scope:
+                    del value["within"]
             require_scope_choice(value, declaration)
             bindings = value.get("bindings", {})
             if not isinstance(bindings, dict) or any(not isinstance(key, str) or not isinstance(item, str)
@@ -505,13 +514,52 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
     return cases
 
 
+def guard_view_transitions(case: dict, declarations: dict) -> None:
+    """Keep a source-declared view container observable when its navigation selects a view."""
+    navigations = {uid: item["view_container"] for uid, item in declarations.items() if "view_container" in item}
+    if not navigations:
+        return
+    named_navigation = {}
+    for uid, item in declarations.items():
+        if item["role"] == "navigation":
+            key = item["requirement_id"], item.get("resolved_accessible_name", item["label"])
+            named_navigation[key] = uid
+    steps, pending_check = [], None
+    for step in case["steps"]:
+        if pending_check and step["op"] != "expect":
+            steps.append(pending_check)
+            pending_check = None
+        steps.append(step)
+        if step["op"] != "click":
+            continue
+        selector = step["target"]
+        if scope := selector.get("within"):
+            navigation = scope.get("declaration")
+            if navigation is None and scope.get("role") == "navigation":
+                navigation = named_navigation.get((case["requirement_id"], scope.get("name")))
+        else:
+            navigation = declarations.get(selector.get("declaration"), {}).get("container")
+        if view := navigations.get(navigation):
+            target = view["declaration"]
+            # Follow the view's assertions so an old panel cannot pass before loading completes.
+            pending_check = {"op": "expect", "check": "visible", "target": {"declaration": target},
+                             "scope_source": view["source"]}
+            if target not in case["ui_checks"]:
+                case["ui_checks"] = sorted([*case["ui_checks"], target])
+    if pending_check:
+        steps.append(pending_check)
+    case["steps"] = steps
+
+
 def compile_plan(requirements: Path, output: Path, plan: dict, *, require_coverage=True) -> dict:
     """Produce code and its evidence manifest from the same validated case objects."""
     raw, contracts = compile_requirements(requirements)
     cases = validate_plan(raw, contracts, plan, require_coverage=require_coverage, _annotate_scope=True)
     if not cases:
         raise ValueError("A compiled test suite needs at least one valid case")
+    declarations = resolve_names(raw, contracts, plan.get("name_resolutions", {}))
     for case in cases:
+        guard_view_transitions(case, declarations)
         identity = json.dumps([case["scenario_id"], case["title"]], ensure_ascii=False)
         case["selection_tag"] = "@arc-" + sha256(identity.encode("utf-8")).hexdigest()
     scenario_sources = contracts["scenario_sources"]
@@ -519,7 +567,6 @@ def compile_plan(requirements: Path, output: Path, plan: dict, *, require_covera
     output = output.resolve()
     if output.exists() or output.is_relative_to(requirements.resolve()) or requirements.resolve().is_relative_to(output):
         raise ValueError("Use a new test-plan output separate from the original input")
-    declarations = resolve_names(raw, contracts, plan.get("name_resolutions", {}))
     runtime = Path(__file__).with_name("plan_runtime.ts").read_text(encoding="utf-8")
     source = 'import { test } from "./application-fixture";\nimport { execute, type CasePlan } from "./plan-runtime";\n'
     source += "const cases: CasePlan[] = " + json.dumps(cases, ensure_ascii=False, indent=2) + ";\n"
