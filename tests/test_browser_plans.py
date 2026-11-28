@@ -548,7 +548,8 @@ description: 'Click Save to show "Saved"(role=status) with "Undo"(role=button). 
         cases = [{"requirement_id": "R", "title": title, "source": "requirements.yaml#/description",
                   "steps": [{"op": "goto", "url": "/"},
                             {"op": "expect", "check": "visible", "target": {"role": "heading", "name": name}}]}
-                 for title, name in [("Open (notes) +", "Notes"), ("Open (notes) + details", "Missing")]]
+                 for title, name in [("Open (notes) +", "Notes"), ("Open (notes) + details", "Missing"),
+                                     ("Later case", "Notes")]]
         directory = self.root / "tagged"
         manifest = compile_plan(self.input, directory, {"cases": cases})
         tags = [case["selection_tag"] for case in manifest["cases"]]
@@ -560,16 +561,20 @@ description: 'Click Save to show "Saved"(role=status) with "Undo"(role=button). 
             try:
                 url = f"http://127.0.0.1:{server.server_port}"
                 focused = suite(url, self.root / "focused", 30, selection=tags[:1])
-                final = suite(url, self.root / "final", 30)
+                fast = suite(url, self.root / "fast", 30)
+                final = suite(url, self.root / "final", 30, exhaustive=True)
             finally:
                 server.shutdown()
                 thread.join(timeout=5)
         self.assertTrue(focused["passed"], focused)
         self.assertEqual([item["selection_tag"] for item in focused["cases"]], tags[:1])
-        self.assertEqual(focused["selection"], {"selected": 1, "executed": 1, "not_selected": 1, "not_executed": 0})
+        self.assertEqual(focused["selection"], {"selected": 1, "executed": 1, "not_selected": 2, "not_executed": 0})
         self.assertEqual(focused["requirements"]["R"]["status"], "UNVERIFIED")
+        self.assertEqual(fast["selection"]["not_executed"], 1)
         self.assertFalse(final["passed"], final)
-        self.assertEqual(final["selection"], {"selected": 2, "executed": 2, "not_selected": 0, "not_executed": 0})
+        self.assertEqual(final["selection"], {"selected": 3, "executed": 3, "not_selected": 0, "not_executed": 0})
+        self.assertEqual({case["selection_tag"]: case["status"] for case in final["cases"]},
+                         {tags[0]: "PASSED", tags[1]: "FAILED", tags[2]: "PASSED"})
         self.assertIn("plan_failure", next(item for item in final["cases"] if item["status"] == "FAILED"))
 
     def template_plan(self, label, variables=None, **target_options):
@@ -930,6 +935,54 @@ description: 'Show "Saved"(role=status). This status has no accessible name.'
                          {"step": 5, "before": "/records/1/edit", "after": "/records/1/edit"})
         self.assertIn("getByRole('heading'", case["errors"][0]["message"])
         self.assertIn("Edit record", case["errors"][0]["message"])
+
+    @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
+    def test_failed_action_reports_intervening_main_frame_navigation(self):
+        plan = self.plan()
+        plan["cases"][0]["steps"] = [
+            {"op": "goto", "url": "/"},
+            {"op": "click", "target": {"role": "button", "name": "Browse"}},
+            {"op": "click", "target": {"role": "button", "name": "Filter"}},
+            {"op": "expect", "check": "visible", "target": {"role": "region", "name": "Filter panel"}},
+        ]
+        directory = self.root / "suite"
+        compile_plan(self.input, directory, plan)
+        suite = BrowserSuite(directory, Path(os.environ["REACT_PLAYWRIGHT_CLI"]),
+                             channel=os.environ.get("REACT_BROWSER_CHANNEL"))
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b"""<button>Browse</button><script>
+                    document.querySelector('button').onclick = () => {
+                        history.pushState(null, '', '/browse');
+                        document.body.innerHTML = '<button disabled>Filter</button>';
+                        setTimeout(() => {
+                            history.replaceState(null, '', '/');
+                            document.body.innerHTML = '<h1>Home</h1>';
+                        }, 180);
+                    };
+                </script>""")
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                result = suite(f"http://127.0.0.1:{server.server_port}", self.root / "run", 60)
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+        self.assertEqual(result["kind"], "ASSERTION_FAILURE", result)
+        diagnostic = result["cases"][0]["plan_failure"]
+        self.assertEqual(diagnostic["step"]["target"]["name"], "Filter")
+        self.assertEqual(diagnostic["page_path_at_error"], "/")
+        self.assertEqual([(hop["from"], hop["to"]) for hop in diagnostic["route_changes"][-2:]],
+                         [("/", "/browse"), ("/browse", "/")])
 
     @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
     def test_browser_backend_accepts_valid_markup_and_rejects_semantic_mutants(self):

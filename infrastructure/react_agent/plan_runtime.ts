@@ -1,4 +1,4 @@
-import { expect, test, type BrowserContext, type Locator, type Page } from "@playwright/test";
+import { expect, test, type BrowserContext, type Frame, type Locator, type Page } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 
 type Target = { role?: string; name?: string; text?: string; declaration?: string; within?: Target;
@@ -264,8 +264,26 @@ export async function execute(page: Page, plan: CasePlan, declarations: Record<s
   const actorContexts: BrowserContext[] = [];
   const recent = new Map<string, ReturnType<typeof describeStep>[]>();
   const reloads = new Map<string, { step: number; before: string; after: string }>();
+  const routes = new Map<Page, { step: number; from: string; to: string }[]>();
+  const removeListeners: (() => void)[] = [];
+  let currentStep = 0;
+  function trackRoutes(actorPage: Page) {
+    let previous = pagePath(actorPage);
+    const listener = (frame: Frame) => {
+      if (frame !== actorPage.mainFrame()) return;
+      const next = pagePath(actorPage);
+      if (next === previous) return;
+      const trail = routes.get(actorPage) ?? [];
+      routes.set(actorPage, [...trail.slice(-4), { step: currentStep, from: previous, to: next }]);
+      previous = next;
+    };
+    actorPage.on("framenavigated", listener);
+    removeListeners.push(() => actorPage.off("framenavigated", listener));
+  }
+  trackRoutes(page);
   try {
     for (const [index, step] of plan.steps.entries()) {
+      currentStep = index + 1;
       activeActor = step.actor ?? activeActor;
       let actorPage = actorPages.get(activeActor);
       const completed = recent.get(activeActor) ?? [];
@@ -277,6 +295,7 @@ export async function execute(page: Page, plan: CasePlan, declarations: Record<s
         page_path_before_step: actorPage ? pagePath(actorPage) : undefined,
         recent_steps: completed.length ? completed : undefined,
         last_reload: reloads.get(activeActor),
+        route_changes: actorPage ? routes.get(actorPage) : undefined,
       };
       // Record the active step before awaiting it so a test timeout can still report where it stopped.
       diagnostic.description = JSON.stringify(location);
@@ -288,6 +307,7 @@ export async function execute(page: Page, plan: CasePlan, declarations: Record<s
           actorContexts.push(context);
           actorPage = await context.newPage();
           actorPages.set(activeActor, actorPage);
+          trackRoutes(actorPage);
         }
         await executeStep(actorPage, step, variables, declarations, applicationURL);
         recent.set(activeActor, [...completed.slice(-3), location.step]);
@@ -297,12 +317,16 @@ export async function execute(page: Page, plan: CasePlan, declarations: Record<s
           });
         }
       } catch (error) {
-        diagnostic.description = JSON.stringify({ ...location, page_path_at_error: actorPage ? pagePath(actorPage) : undefined });
+        diagnostic.description = JSON.stringify({ ...location,
+          page_path_at_error: actorPage ? pagePath(actorPage) : undefined,
+          route_changes: actorPage ? routes.get(actorPage) : undefined,
+        });
         throw error;
       }
     }
     annotations.splice(annotations.indexOf(diagnostic), 1);
   } finally {
+    removeListeners.forEach(remove => remove());
     await Promise.allSettled(actorContexts.map(context => context.close()));
   }
 }

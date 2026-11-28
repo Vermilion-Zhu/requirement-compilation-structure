@@ -104,7 +104,8 @@ class ConversationModel(TextModel):
         return parse_json_object(response.choices[0].message.content), usage
 
 
-def startup_check(output: Path, timeout: float, *, acceptance=None, reuse_build=False, selection=None) -> dict:
+def startup_check(output: Path, timeout: float, *, acceptance=None, reuse_build=False, selection=None,
+                  exhaustive=False) -> dict:
     """Check the actual build and a temporary server, cleaning up its entire tree."""
     if not math.isfinite(timeout):
         cases = getattr(acceptance, "manifest", None) or {}
@@ -114,7 +115,10 @@ def startup_check(output: Path, timeout: float, *, acceptance=None, reuse_build=
     started = monotonic()
     bind = getattr(acceptance, "for_application", None)
     if callable(bind):
-        acceptance = bind(output) if selection is None else bind(output, selection=selection)
+        options = {"selection": selection} if selection is not None else {}
+        if exhaustive:
+            options["exhaustive"] = True
+        acceptance = bind(output, **options)
     if not reuse_build:
         try:
             build = capture_process([*npm_command(), "run", "build"], cwd=output, timeout=min(timeout, 300),
@@ -179,7 +183,6 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
     progress_passed = 0
     last_failure = None
     repeated_verifications = 0
-    full_failure_revision = None
     diagnostic_source = None
     diagnostic_case = None
     diagnostic_rounds = 0
@@ -223,6 +226,12 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
     report["framework"] = {key: value for key, value in version.items() if key != "files"}
     report["input"] = {key: contracts[key] for key in ("source_sha256", "requirement_sha256")}
     report["acceptance_source_hashes"] = getattr(acceptance, "hashes", None)
+    if schedule is not None:
+        previous = session["report"] if session else {}
+        if previous.get("acceptance_source_hashes") == report["acceptance_source_hashes"]:
+            schedule.history.update({tag: history for tag, history in previous.get("case_repairs", {}).items()
+                                     if tag in schedule.cases})
+        report.update(case_repairs=schedule.history, case_repair_limit=schedule.repair_limit)
     report["requirements"] = {rid: {"status": "UNVERIFIED"} for rid in contracts["implementation_ids"]}
     messages = [{"role": "user", "content": json.dumps({
         "requirement_contracts": contracts, "application_root": str(output),
@@ -261,13 +270,19 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
         with trajectory.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(event, ensure_ascii=False) + "\n")
 
-    def actions_with_verification(actions, observations, step):
+    def actions_with_verification(actions, observations, step, repair):
         """Return to frozen evidence when the agent keeps probing after an assertion failure."""
         nonlocal diagnostic_source, diagnostic_rounds
         yield from ((action, False) for action in actions)
-        if (diagnostic_source is None or report["status"] != "RUNNING" or not observations
+        if (report["status"] != "RUNNING" or not observations
                 or any(obs["tool"] in {"verify", "finish"} and "passed" in obs["result"] for obs in observations)
                 or monotonic() >= deadline):
+            return
+        if repair and repair["round"] == repair["limit"]:
+            print(f"[VERIFY] Repair budget used for {repair['case']}; continuing frozen checks.", flush=True)
+            yield {"tool": "verify", "summary": "Controller check at the repair budget"}, True
+            return
+        if diagnostic_source is None:
             return
         current_source = workspace.implementation_fingerprint()
         if current_source != diagnostic_source:
@@ -285,7 +300,6 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
 
     def scheduled_check(step, reuse, failed_case=None):
         """Advance through green focused checks without asking the model to verify again."""
-        nonlocal full_failure_revision
         while True:
             mode, tags = schedule.choose() if step < hard_step_limit else ("full", None)
             replay = mode == "targeted" and failed_case in tags
@@ -296,12 +310,14 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
             remaining = deadline - monotonic()
             if remaining <= 0:
                 return {"passed": False, "stage": "budget", "error": "Time budget exhausted before verification"}
-            result = startup_check(output, remaining, acceptance=acceptance, reuse_build=reuse, selection=tags)
+            exhaustive = mode == "full" and any(schedule.exhausted(tag) for tag in schedule.history)
+            options = {"exhaustive": True} if exhaustive else {}
+            result = startup_check(output, remaining, acceptance=acceptance, reuse_build=reuse, selection=tags, **options)
             evidence = result.get("acceptance", {})
-            schedule.observe(mode, evidence)
-            if mode == "full":
-                full_failure_revision = workspace.revision if evidence.get("kind") == "ASSERTION_FAILURE" else None
+            schedule.observe(evidence)
             selection = {"mode": mode, **evidence.get("selection", {}), "deferred": len(schedule.deferred())}
+            if exhaustive:
+                selection["exhaustive"] = True
             result.update(verification_selection=selection, build_reused=reuse)
             report["build_reuse_count"] = report.get("build_reuse_count", 0) + int(reuse)
             event = {"step": step, **selection, "result": evidence.get("kind", result.get("stage")),
@@ -314,7 +330,11 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
             replay_note = f" | frozen replay: {schedule.cases[tags[0]]['title']}" if replay else ""
             print(f"[VERIFY] {mode} | {selection.get('executed', 0)}/{selection.get('selected', 0)} executed"
                   f" | {selection['deferred']} deferred | {event['browser_seconds']:.1f}s browser{replay_note}", flush=True)
-            if mode == "full" or not result.get("passed") or not evidence:
+            failed_tags = [case.get("selection_tag") for case in evidence.get("cases", [])
+                           if case.get("status") == "FAILED"]
+            exhausted_failures = (evidence.get("kind") == "ASSERTION_FAILURE" and bool(failed_tags)
+                                  and all(tag in schedule.cases and schedule.exhausted(tag) for tag in failed_tags))
+            if mode == "full" or not evidence or (not result.get("passed") and not exhausted_failures):
                 return result
             after = workspace.build_snapshot() if before else None
             reuse = bool(after and before[0] == after[0] and after[1] is not None
@@ -346,6 +366,13 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                 break
             report["steps"] = step
             preflight = resume and step == 1
+            repair = schedule.begin_repair() if schedule is not None and not preflight else None
+            if repair:
+                record({"step": step, "repair_attempt": repair})
+                payload = json.loads(messages[-1]["content"])
+                payload["repair_focus"] = repair
+                messages[-1] = {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}
+                print(f"[REPAIR] {repair['case']} | {repair['round']}/{repair['limit']}", flush=True)
             before = monotonic()
             try:
                 if preflight:
@@ -356,7 +383,10 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
             except ValueError as error:
                 messages.append({"role": "user", "content": json.dumps({"format_error": str(error)})})
                 record({"step": step, "format_error": str(error)})
-                continue
+                if not repair or repair["round"] < repair["limit"]:
+                    continue
+                reply, usage = {"progress": "Controller checking after repair budget",
+                                "actions": [{"tool": "verify"}]}, {}
             finally:
                 if not preflight:
                     report["model_seconds"] += monotonic() - before
@@ -383,7 +413,7 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                 observations.append({"tool": "invalid", "result": {
                     "error": "Use verify once as the last action, or finish as the only action"}})
                 actions = []
-            for action, automatic in actions_with_verification(actions, observations, step):
+            for action, automatic in actions_with_verification(actions, observations, step, repair):
                 remaining = deadline-monotonic()
                 if remaining <= 0:
                     break
@@ -417,7 +447,7 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                                                  if evidence.get("kind") == "ASSERTION_FAILURE" else None)
                             diagnostic_case = next((
                                 case["selection_tag"] for case in evidence.get("cases", [])
-                                if case.get("status") == "FAILED" and case.get("selection_tag") in schedule.cases
+                                if case.get("status") == "FAILED" and case.get("selection_tag") in schedule.active()
                                 and isinstance((case.get("plan_failure") or {}).get("step", {}).get("number"), int)
                             ), None) if diagnostic_source is not None else None
                         if evidence:
@@ -425,7 +455,9 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                                 report["requirements"][rid] = evidence.get("requirements", {}).get(rid, {"status": "UNVERIFIED"})
                                 if rid in uncovered_requirements and report["requirements"][rid]["status"] == "PASSED":
                                     report["requirements"][rid] = {**report["requirements"][rid], "status": "UNVERIFIED"}
-                        if evidence.get("kind") in {"CHECK_ENVIRONMENT_ERROR", "TEST_SUITE_ERROR", "TEST_SUITE_CHANGED"}:
+                        if (evidence.get("kind") in {"CHECK_ENVIRONMENT_ERROR", "TEST_SUITE_ERROR", "TEST_SUITE_CHANGED"}
+                                or (evidence.get("kind") == "CHECK_TIMEOUT"
+                                    and result.get("verification_selection", {}).get("exhaustive"))):
                             report.update(status=evidence["kind"])
                         if result.get("passed") and result.get("verification_selection", {}).get("mode", "full") == "full":
                             verified = bool(evidence) and all(item["status"] == "PASSED" for item in report["requirements"].values())
@@ -453,7 +485,6 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                         before_build = None
                         if action.get("tool") == "run":
                             build_snapshot = None
-                            full_failure_revision = None
                             if action.get("argv") == ["npm", "run", "build"] and checker is None:
                                 before_build = workspace.build_snapshot()
                                 remaining = deadline - monotonic()
@@ -482,16 +513,18 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                     path = arc / "verification" / f"feedback-{uuid4().hex[:12]}.json"
                     save_json(path, result)
                     projection = result if "passed" in result else {**result, "passed": False, "stage": "tool"}
-                    feedback = verification_feedback(projection)
+                    deferred = schedule.deferred() if schedule is not None else ()
+                    feedback = verification_feedback(projection, deferred_tags=deferred)
                     observation = {**observation, "result": feedback}
-                    failure = verification_failure_key(feedback)
-                    if (schedule is not None and schedule.stalled and workspace.revision == full_failure_revision
+                    failure = verification_failure_key(feedback) if schedule is None else None
+                    if (schedule is not None and deferred and not schedule.active()
+                            and result.get("verification_selection", {}).get("exhaustive")
                             and feedback.get("status") == "ASSERTION_FAILURE"):
                         report.update(status="VERIFICATION_STALLED",
-                            verification_stall={"verification_selection": result["verification_selection"],
+                            verification_stall={"deferred_cases": deferred,
                                                 "feedback": {**feedback, "report_path": path.relative_to(output).as_posix()}})
                         record({"step": step, "verification_stall": report["verification_stall"]})
-                        print("[REACT] Stopping after the full and focused checks confirmed the same deferred failure.", flush=True)
+                        print("[REACT] Frozen acceptance still fails for cases with no remaining repair rounds.", flush=True)
                     elif schedule is None and failure is not None and all(
                             result.get(key) is True for key in ("build", "health", "page")):
                         current_failure = (workspace.revision, failure)

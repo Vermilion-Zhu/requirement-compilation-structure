@@ -507,7 +507,8 @@ class ReactAgentTests(unittest.TestCase):
                               {"tool": "run", "argv": ["node", f"scripts/probe{n}.mjs"]}]} for n in range(9)]
         edit = {"actions": [{"tool": "write", "path": "frontend/src/notes.ts", "content": "export const notes = [];"}]}
         replies = [*probes[:2], verify, *probes[2:6], edit, *probes[4:]]
-        with (patch("infrastructure.react_agent.runner.startup_check", side_effect=[failure, copy.deepcopy(final), final]) as check,
+        with (patch("infrastructure.react_agent.runner.AcceptanceSchedule.repair_limit", 20),
+              patch("infrastructure.react_agent.runner.startup_check", side_effect=[failure, copy.deepcopy(final), final]) as check,
               patch("infrastructure.react_agent.tools.capture_process",
                     return_value={"returncode": 1, "output": "Probe failed", "elapsed_seconds": 0.01})):
             model, report = self.run_agent(replies, acceptance=suite, max_steps=20)
@@ -549,6 +550,53 @@ class ReactAgentTests(unittest.TestCase):
         self.assertEqual(report["automatic_verifications"], [{"step": 3, "diagnostic_rounds": 2}])
         self.assertEqual(report["verification_schedule"][1]["frozen_replay"], first["selection_tag"])
         self.assertTrue(report["behavior_verified"])
+
+    def test_repair_budget_moves_to_other_cases_despite_continuous_code_edits(self):
+        (self.input / "requirements.yaml").write_text("id: R\ndescription: Open the notes\n", encoding="utf-8")
+        directory = self.root / "acceptance"
+        cases = [{"requirement_id": "R", "title": title, "source": "requirements.yaml#/description",
+                  "steps": [{"op": "goto", "url": "/"},
+                            {"op": "expect", "check": "visible", "target": {"text": title}}]}
+                 for title in ("Filter", "Other workflow")]
+        first, other = compile_plan(self.input, directory, {"cases": cases})["cases"]
+        cli = self.root / "node_modules/@playwright/test/cli.js"
+        cli.parent.mkdir(parents=True)
+        cli.write_text("// stub", encoding="utf-8")
+        suite = BrowserSuite(directory, cli)
+
+        def failing(step, *, final=False):
+            failed = {**first, "status": "FAILED", "plan_failure": {"step": {"number": step, "op": "click"}},
+                      "errors": [{"message": "filter missing"}]}
+            return {"passed": False, "acceptance": {"kind": "ASSERTION_FAILURE",
+                    "cases": [failed, *([passed] if final else [])], "requirements": {"R": {"status": "FAILED"}}}}
+
+        passed = {**other, "status": "PASSED"}
+        other_check = {"passed": True, "acceptance": {"kind": "ACCEPTANCE_PASSED", "cases": [passed]}}
+        verify = {"tool": "verify"}
+        replies = [{"actions": [verify]}]
+        for number in range(1, 7):
+            edit = {"tool": "write", "path": "frontend/src/filter.ts", "content": f"export const n = {number};"}
+            replies.append({"actions": [edit, verify] if number <= 3 else [edit]})
+        build_error = {"passed": False, "stage": "build", "build": "TypeScript error"}
+        with patch("infrastructure.react_agent.runner.startup_check",
+                   side_effect=[failing(4), failing(5), build_error, failing(4), other_check,
+                                failing(5, final=True)]) as check:
+            model, report = self.run_agent(replies, acceptance=suite, max_steps=20)
+        self.assertEqual([call.kwargs["selection"] for call in check.call_args_list],
+                         [None, *([[first["selection_tag"]]] * 3), [other["selection_tag"]], None])
+        self.assertTrue(check.call_args.kwargs["exhaustive"])
+        self.assertEqual(report["status"], "VERIFICATION_STALLED")
+        self.assertFalse(report["behavior_verified"])
+        self.assertEqual(report["requirements"]["R"]["status"], "FAILED")
+        self.assertEqual(report["case_repairs"][first["selection_tag"]]["repair_rounds"], 6)
+        self.assertEqual(report["case_repairs"][first["selection_tag"]]["failed_checks"], 4)
+        self.assertEqual(report["case_repairs"][first["selection_tag"]]["last_failed_step"], 5)
+        self.assertEqual(report["verification_stall"]["feedback"]["deferred_cases"], ["R / Filter"])
+        self.assertEqual(len(model.requests), 7)
+        events = [json.loads(line) for line in
+                  (self.output / ".arc/react-trajectory.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([event["repair_attempt"]["round"] for event in events if "repair_attempt" in event],
+                         list(range(1, 7)))
 
     def failed_named_record_check(self, field="book"):
         error = "locator.click: Timeout 10000ms exceeded.\nCall log:\n- waiting for " + field + " [" + str(uuid4()) + "]"

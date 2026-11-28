@@ -1,24 +1,40 @@
-"""Schedule frozen case checks without treating partial evidence as a release verdict."""
-
-import re
-
+"""Schedule frozen cases with a cumulative repair budget per case."""
 
 class AcceptanceSchedule:
     batch_size = 12
-    failure_limit = 3
+    repair_limit = 6
 
     def __init__(self, cases: list[dict]):
         self.cases = {case["selection_tag"]: case for case in cases}
         self.seen = set()
-        self.streaks = {}
-        self.revisit = []
-        self.stalled = False
+        self.failed = {}
+        self.history = {}
+
+    def case_history(self, tag: str) -> dict:
+        case = self.cases[tag]
+        return self.history.setdefault(tag, {"case": case["title"], "scenario_id": case["scenario_id"],
+                                             "repair_rounds": 0, "failed_checks": 0})
+
+    def exhausted(self, tag: str) -> bool:
+        return self.history.get(tag, {}).get("repair_rounds", 0) >= self.repair_limit
 
     def deferred(self) -> list[str]:
-        return [tag for tag, (_, count) in self.streaks.items() if count >= self.failure_limit]
+        return [tag for tag in self.failed if self.exhausted(tag)]
+
+    def active(self) -> list[str]:
+        return [tag for tag in self.failed if not self.exhausted(tag)]
+
+    def begin_repair(self) -> dict | None:
+        if not (active := self.active()):
+            return None
+        tag = active[0]
+        history = self.case_history(tag)
+        history["repair_rounds"] += 1
+        return {"selection_tag": tag, "case": history["case"], "round": history["repair_rounds"],
+                "limit": self.repair_limit}
 
     def choose(self) -> tuple[str, list[str] | None]:
-        if not self.seen and not self.streaks:
+        if not self.seen:
             if len(self.cases) <= self.batch_size:
                 return "full", None
             branches = {}
@@ -27,62 +43,28 @@ class AcceptanceSchedule:
                 branch = (case["scenario_id"].partition("#")[0], *pointer.split("/")[:3])
                 branches.setdefault(branch, tag)
             return "sample", list(branches.values())[:self.batch_size]
-        if self.revisit:
-            return "revisit", self.revisit[:self.batch_size]
-        active = [tag for tag, (_, count) in self.streaks.items() if count < self.failure_limit]
-        if active:
+        if active := self.active():
             return "targeted", active[:self.batch_size]
-        untested = [tag for tag in self.cases if self.streaks and tag not in self.seen]
-        if untested:
+        if self.failed and (untested := [tag for tag in self.cases if tag not in self.seen]):
             return "untested", untested[:self.batch_size]
         return "full", None
 
-    def observe(self, mode: str, evidence: dict) -> None:
+    def observe(self, evidence: dict) -> None:
         if evidence.get("kind") not in {"ACCEPTANCE_PASSED", "ASSERTION_FAILURE"}:
             return
-        previous = self.streaks.copy()
-        pending = set(self.revisit[:self.batch_size])
-        confirmed = set()
-        self.stalled = False
-        if mode == "revisit":
-            self.revisit = self.revisit[self.batch_size:]
         for case in evidence.get("cases", []):
-            tag = case.get("selection_tag")
-            status = case["status"]
+            tag, status = case.get("selection_tag"), case["status"]
             if tag not in self.cases or status not in {"PASSED", "FAILED"}:
                 continue
             self.seen.add(tag)
             if status == "PASSED":
-                self.streaks.pop(tag, None)
+                self.failed.pop(tag, None)
+                if tag in self.history:
+                    self.history[tag]["last_status"] = status
                 continue
-            key = failure_identity(case)
-            old_key, count = previous.get(tag, (None, 0))
-            self.streaks[tag] = (key, count + 1 if key and key == old_key else 1)
-            if mode == "full" and key and key == old_key and count >= self.failure_limit:
-                if tag not in self.revisit:
-                    self.revisit.append(tag)
-            if tag in pending and key and key == old_key:
-                confirmed.add(tag)
-        if mode == "revisit":
-            # A failed final check already returned this exact defect to the model.
-            # Give it a focused opportunity and keep the last full failure in evidence.
-            self.stalled = (bool(pending) and confirmed == pending and not self.revisit
-                            and len(self.seen) == len(self.cases)
-                            and all(count >= self.failure_limit and previous.get(tag, (None,))[0] == key
-                                    for tag, (key, count) in self.streaks.items()))
-
-
-def failure_identity(case):
-    step = (case.get("plan_failure") or {}).get("step") or {}
-    if not isinstance(step.get("number"), int):
-        return None
-    errors = case.get("errors", [])
-    message = re.sub(r"\x1b\[[0-9;]*m", "", errors[0].get("message", "")) if errors else ""
-    headline = message.lstrip().split("\n", 1)[0].lower()
-    if "strict mode violation" in headline:
-        kind = "ambiguous_locator"
-    elif "timeout" in headline:
-        kind = "timeout"
-    else:
-        kind = "assertion" if step.get("check") else "action"
-    return step["number"], step.get("op"), step.get("check"), kind
+            self.failed[tag] = None
+            history = self.case_history(tag)
+            history["failed_checks"] += 1
+            history["last_status"] = status
+            step = (case.get("plan_failure") or {}).get("step") or {}
+            history["last_failed_step"] = step.get("number")

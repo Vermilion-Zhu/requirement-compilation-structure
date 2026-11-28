@@ -95,7 +95,7 @@ def record_failure_details(headline: str) -> dict | None:
     return details
 
 
-def verification_feedback(result: dict) -> dict:
+def verification_feedback(result: dict, *, deferred_tags=()) -> dict:
     """Summarize case inventory while keeping failure evidence available inline."""
     feedback = {"passed": bool(result.get("passed"))}
     acceptance = result.get("acceptance")
@@ -128,6 +128,10 @@ def verification_feedback(result: dict) -> dict:
         feedback["diagnostics"] = acceptance
         return feedback
 
+    deferred = [case["title"] for case in failures if case.get("selection_tag") in deferred_tags]
+    if deferred:
+        feedback["deferred_cases"] = deferred
+        failures = [case for case in failures if case.get("selection_tag") not in deferred_tags]
     feedback["failed_cases"] = failures
     for key in ("error", "errors", "runner_notes"):
         if acceptance.get(key):
@@ -137,6 +141,8 @@ def verification_feedback(result: dict) -> dict:
     if failed_requirements:
         feedback["failed_requirements"] = failed_requirements
 
+    if not failures:
+        return feedback
     failure = failures[0]
     first = {"case": failure.get("title"), "file": failure.get("file")}
     ids = [rid for rid in failure.get("requirement_ids", []) if rid != "UNMAPPED"]
@@ -219,17 +225,17 @@ class BrowserSuite:
                 for path in self.directory.rglob("*") if path.is_file() and
                 not any(part in {"node_modules", ".git"} for part in path.relative_to(self.directory).parts)}
 
-    def for_application(self, root: Path, *, selection=None):
+    def for_application(self, root: Path, *, selection=None, exhaustive=False):
         """Bind the application root without sharing mutable run state across checks."""
         return lambda url, artifacts, timeout: self(
-            url, artifacts, timeout, application_root=root.resolve(), selection=selection)
+            url, artifacts, timeout, application_root=root.resolve(), selection=selection, exhaustive=exhaustive)
 
     def collect(self, artifacts: Path, timeout: float = 30) -> dict:
         """Check executable case inventory against the compiler's evidence manifest."""
         return self("http://127.0.0.1:9", artifacts, timeout, collect_only=True)
 
     def __call__(self, url: str, artifacts: Path, timeout: float, *,
-                 collect_only=False, application_root=None, selection=None) -> dict:
+                 collect_only=False, application_root=None, selection=None, exhaustive=False) -> dict:
         artifacts = artifacts.resolve()
         if self.snapshot() != self.hashes:
             return {"passed": False, "kind": "TEST_SUITE_CHANGED", "error": "Frozen acceptance files changed"}
@@ -244,9 +250,10 @@ class BrowserSuite:
         use = {"baseURL": url, "screenshot": "only-on-failure", "trace": "retain-on-failure", "actionTimeout": 10000}
         if self.channel:
             use["channel"] = self.channel
+        max_failures = 0 if exhaustive else self.max_failures if selection is None else 2
         config = {"testDir": str(self.directory), "testMatch": "*.spec.ts", "workers": 1,
                   "retries": 0, "fullyParallel": False, "timeout": self.test_timeout,
-                  "maxFailures": self.max_failures if selection is None else 2,
+                  "maxFailures": max_failures,
                   "outputDir": str(artifacts / "artifacts"), "use": use}
         path = artifacts / "playwright.config.cjs"
         path.write_text("module.exports=" + json.dumps(config), encoding="utf-8")

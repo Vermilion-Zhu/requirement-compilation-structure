@@ -34,9 +34,10 @@ Use verify after implementing the requested workflows. It runs checks and return
 failures for application repair. The controller chooses which frozen cases to run.
 A focused pass is local evidence; full frozen acceptance completes the run.
 Continue with other reported failures when a case is deferred. The final suite includes it.
-Use verify for browser feedback and to replay a frozen failure after a repair.
-Use failed_cases.plan_failure and the observed assertion to diagnose the exact flow.
-Use a separate probe only to isolate a specific cause the replay cannot distinguish.
+Use verify to replay a frozen failure after a repair. When repair_focus is supplied,
+work on that case using failed_cases.plan_failure. If route_changes show an unexpected
+redirect, inspect its source before changing the target control. Move on from deferred
+cases. Use a probe only to isolate a cause the replay cannot distinguish.
 
 Return a JSON object with progress (a brief string) and actions (an ordered array).
 Tools use the following objects. Paths are relative to the application unless prefixed
