@@ -269,7 +269,7 @@ description: 'Click Save to show "Saved"(role=status) with "Undo"(role=button). 
                          {"R / separate": "PASSED", "R / missing": "FAILED", "R / mixed": "FAILED"},
                          results["R / separate"]["errors"])
         self.assertIn("toHaveCount", results["R / missing"]["errors"][0]["message"])
-        self.assertEqual(results["R / mixed"]["plan_failure"]["step"]["scope_evidence"]["source"],
+        self.assertEqual(results["R / mixed"]["plan_failure"]["step"]["scope_source"],
                          "requirements.yaml#/children/0/scenarios/0/steps/0/Then")
 
     @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")

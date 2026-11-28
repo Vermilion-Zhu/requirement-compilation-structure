@@ -163,11 +163,28 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
     owners = {item["id"]: item["source"] for item in contracts["contracts"]}
     scenario_sources = contracts["scenario_sources"]
     declarations = resolve_names(raw, contracts, plan.get("name_resolutions", {}))
+    def declared_name(declaration):
+        return declaration.get("resolved_accessible_name", declaration.get("default_accessible_name", declaration["label"]))
+
+    def referenced_declaration(selector):
+        uid = selector.get("declaration")
+        return declarations.get(uid) if isinstance(uid, str) else None
+
+    def scope_identity(scope):
+        if isinstance(scope, dict):
+            declaration = referenced_declaration(scope)
+            if declaration:
+                return declaration["role"], declared_name(declaration)
+            role, name = scope.get("role"), scope.get("name")
+            if isinstance(role, str) and isinstance(name, str):
+                return playwright_role(role), name
+        return None
+
     seen = set()
     literals = {}
     named_containers = {}
     for declaration in declarations.values():
-        label = declaration.get("resolved_accessible_name", declaration.get("default_accessible_name", declaration["label"]))
+        label = declared_name(declaration)
         if not DECLARATION_SLOT.search(label):
             if declaration["role"] in CONTAINER_ROLES and not declaration.get("template"):
                 named_containers.setdefault(declaration["label"].casefold(), set()).add((declaration["role"], label))
@@ -175,17 +192,14 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                 key = (declaration["requirement_id"], role, label)
                 literals.setdefault(key, []).append(declaration)
 
-    def declared_name(declaration):
-        return declaration.get("resolved_accessible_name", declaration.get("default_accessible_name", declaration["label"]))
-
     def scope_owners(scope, owners):
         """Match only source-linked owners actually named by the locator chain."""
         matches = set()
         while isinstance(scope, dict):
-            for owner in owners:
-                if (scope.get("declaration") == owner["id"]
-                        or (playwright_role(scope.get("role")), scope.get("name")) == (owner["role"], declared_name(owner))):
-                    matches.add(owner["id"])
+            uid = scope.get("declaration")
+            identity = scope_identity(scope) if uid is None else None
+            matches.update(owner["id"] for owner in owners
+                           if uid == owner["id"] or identity == (owner["role"], declared_name(owner)))
             scope = scope.get("within")
         return matches
 
@@ -197,8 +211,10 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                 allowed = ", ".join(f'{declared_name(item)} ({item["id"]})' for item in containers)
                 raise ValueError(f"Select one declared container with within for {declaration['label']!r}: {allowed}")
 
-    def source_exclusions(scenario_id):
+    def source_exclusions(scenario_id, targeted_labels):
         """Read only explicit parent-scoped exclusions in the scenario's expected outcomes."""
+        if not targeted_labels:
+            return {}
         scenario = resolve_source(raw, scenario_id)
         exclusions = {}
         source_steps = scenario.get("steps") if isinstance(scenario, dict) else None
@@ -209,11 +225,11 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
             for pattern in EXCLUSION_CLAUSES:
                 for match in pattern.finditer(then):
                     owner, child = (match[key].strip(' "`“”').casefold() for key in ("owner", "child"))
-                    for role, label in sorted(named_containers.get(owner, ())):
-                        exclusions.setdefault(child, {})[(role, label)] = {
-                            "source": f"{scenario_id}/steps/{offset}/Then",
-                            "clause": match[0].lstrip(".; "),
-                        }
+                    # Repeated assertions about a child cannot be paired by name alone.
+                    if targeted_labels.count(child) != 1:
+                        continue
+                    for identity in sorted(named_containers.get(owner, ())):
+                        exclusions.setdefault(child, {})[identity] = f"{scenario_id}/steps/{offset}/Then"
         return exclusions
 
     def exclusion_label(step):
@@ -222,8 +238,7 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
         selector = step.get("target")
         if not isinstance(selector, dict):
             return None
-        uid = selector.get("declaration")
-        declaration = declarations.get(uid) if isinstance(uid, str) else None
+        declaration = referenced_declaration(selector)
         role = declaration["role"] if declaration else selector.get("role")
         label = declaration["label"] if declaration else selector.get("name")
         if not isinstance(role, str) or role not in CONTAINER_ROLES or not isinstance(label, str):
@@ -232,27 +247,16 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
 
     def bind_exclusion(step, choices, scenario_id, index):
         selector = step["target"]
-        label = exclusion_label(step)
-        if not choices:
-            return None
-        scope = selector.get("within")
         if "within" not in selector and len(choices) == 1:
-            owner = next(iter(choices))
-            selector["within"] = {"role": owner[0], "name": owner[1]}
-        else:
-            scope_id = scope.get("declaration") if isinstance(scope, dict) else None
-            parent = declarations.get(scope_id) if isinstance(scope_id, str) else None
-            if parent:
-                owner = (parent["role"], declared_name(parent))
-            elif isinstance(scope, dict) and isinstance(scope.get("role"), str) and isinstance(scope.get("name"), str):
-                owner = (playwright_role(scope["role"]), scope["name"])
-            else:
-                owner = None
-            if owner not in choices:
-                expected = ", ".join(repr(name) for _, name in choices)
-                raise ValueError(f"{scenario_id}, step {index}: exclusion for {label!r} must use within "
-                                 f"for the parent named in the source: {expected}.")
-        return choices[owner]
+            role, name = next(iter(choices))
+            selector["within"] = {"role": role, "name": name}
+        source = choices.get(scope_identity(selector.get("within")))
+        if source is None:
+            label = exclusion_label(step)
+            expected = ", ".join(repr(name) for _, name in choices)
+            raise ValueError(f"{scenario_id}, step {index}: exclusion for {label!r} must use within "
+                             f"for the parent named in the source: {expected}.")
+        return source
 
     def target(value, variables, used, rid):
         if not isinstance(value, dict):
@@ -312,7 +316,7 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                     raise ValueError("Cyclic declaration containers")
                 chain.add(current["id"])
                 used.add(current["id"])
-                name = current.get("resolved_accessible_name", current.get("default_accessible_name", current["label"]))
+                name = declared_name(current)
                 slots = DECLARATION_SLOT.findall(name)
                 remainder = DECLARATION_SLOT.sub("", name)
                 if "{" in remainder or "}" in remainder or any(not slot.strip() for slot in slots):
@@ -382,12 +386,8 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
         unique_names = {name for name, item in variables.items() if item.get("unique")}
         supplied_variables = set()
         assertions = 0
-        exclusions = source_exclusions(scenario_id)
-        if exclusions:
-            targeted_labels = [exclusion_label(step) for step in steps]
-            # Repeated assertions about the same child cannot be paired by its name alone.
-            exclusions = {label: evidence for label, evidence in exclusions.items()
-                          if targeted_labels.count(label) == 1}
+        targeted_labels = [label for step in steps if (label := exclusion_label(step)) is not None]
+        exclusions = source_exclusions(scenario_id, targeted_labels)
         for index, step in enumerate(steps, 1):
             operation = step.get("op") if isinstance(step, dict) else None
             if not isinstance(operation, str) or operation not in ACTIONS:
@@ -411,7 +411,7 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
             if set(step) - fields:
                 raise ValueError("Unknown browser-step options")
             choices = exclusions.get(exclusion_label(step)) if exclusions else None
-            scope_evidence = bind_exclusion(step, choices, scenario_id, index) if choices else None
+            scope_source = bind_exclusion(step, choices, scenario_id, index) if choices else None
             if step["op"] == "goto":
                 url = step.get("url")
                 if not isinstance(url, str) or not url.startswith("/") or url.startswith("//") or "\\" in url:
@@ -490,8 +490,8 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
             missing = set(VARIABLE.findall(json.dumps(step, ensure_ascii=False))) - variables.keys()
             if missing:
                 raise ValueError("Undefined case variables: " + ", ".join(sorted(missing)))
-            if _annotate_scope and scope_evidence:
-                step["scope_evidence"] = scope_evidence
+            if _annotate_scope and scope_source:
+                step["scope_source"] = scope_source
         if not assertions:
             raise ValueError("Each case needs an executable assertion")
         case["ui_checks"] = sorted(used)
