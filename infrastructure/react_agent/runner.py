@@ -29,6 +29,7 @@ from infrastructure.utils.processes import capture_process, npm_command, start_p
 
 
 DIAGNOSTIC_ROUND_LIMIT = 5
+LOCATED_FAILURE_ROUND_LIMIT = 2
 
 
 def proxy_wrapped_connection_reset(error: Exception) -> bool:
@@ -180,6 +181,7 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
     repeated_verifications = 0
     full_failure_revision = None
     diagnostic_source = None
+    diagnostic_case = None
     diagnostic_rounds = 0
     schedule = None
     if checker is None and isinstance(acceptance, BrowserSuite) and acceptance.selectable_cases:
@@ -272,7 +274,8 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
             diagnostic_source, diagnostic_rounds = current_source, 0
             return
         diagnostic_rounds += 1
-        if diagnostic_rounds >= DIAGNOSTIC_ROUND_LIMIT:
+        limit = LOCATED_FAILURE_ROUND_LIMIT if diagnostic_case else DIAGNOSTIC_ROUND_LIMIT
+        if diagnostic_rounds >= limit:
             event = {"step": step, "diagnostic_rounds": diagnostic_rounds}
             report.setdefault("automatic_verifications", []).append(event)
             record({"automatic_verification": event})
@@ -280,11 +283,15 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                   flush=True)
             yield {"tool": "verify", "summary": "Controller recheck after diagnostics"}, True
 
-    def scheduled_check(step, reuse):
+    def scheduled_check(step, reuse, failed_case=None):
         """Advance through green focused checks without asking the model to verify again."""
         nonlocal full_failure_revision
         while True:
             mode, tags = schedule.choose() if step < hard_step_limit else ("full", None)
+            replay = mode == "targeted" and failed_case in tags
+            if replay:
+                tags = [failed_case]
+            failed_case = None
             before = workspace.build_snapshot() if tags else None
             remaining = deadline - monotonic()
             if remaining <= 0:
@@ -300,10 +307,13 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
             event = {"step": step, **selection, "result": evidence.get("kind", result.get("stage")),
                      "browser_seconds": evidence.get("stats", {}).get("duration", 0) / 1000,
                      "build_reused": reuse}
+            if replay:
+                event["frozen_replay"] = tags[0]
             report.setdefault("verification_schedule", []).append(event)
             record({"verification": event})
+            replay_note = f" | frozen replay: {schedule.cases[tags[0]]['title']}" if replay else ""
             print(f"[VERIFY] {mode} | {selection.get('executed', 0)}/{selection.get('selected', 0)} executed"
-                  f" | {selection['deferred']} deferred | {event['browser_seconds']:.1f}s browser", flush=True)
+                  f" | {selection['deferred']} deferred | {event['browser_seconds']:.1f}s browser{replay_note}", flush=True)
             if mode == "full" or not result.get("passed") or not evidence:
                 return result
             after = workspace.build_snapshot() if before else None
@@ -394,7 +404,7 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                             if remaining <= 0:
                                 raise ValueError("Time budget exhausted before verification")
                             if schedule is not None:
-                                result = scheduled_check(step, reuse)
+                                result = scheduled_check(step, reuse, diagnostic_case if automatic else None)
                             else:
                                 result = startup_check(output, remaining, acceptance=acceptance, reuse_build=reuse)
                                 result["build_reused"] = reuse
@@ -405,6 +415,11 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                             diagnostic_rounds = 0
                             diagnostic_source = (workspace.implementation_fingerprint()
                                                  if evidence.get("kind") == "ASSERTION_FAILURE" else None)
+                            diagnostic_case = next((
+                                case["selection_tag"] for case in evidence.get("cases", [])
+                                if case.get("status") == "FAILED" and case.get("selection_tag") in schedule.cases
+                                and isinstance((case.get("plan_failure") or {}).get("step", {}).get("number"), int)
+                            ), None) if diagnostic_source is not None else None
                         if evidence:
                             for rid in report["requirements"]:
                                 report["requirements"][rid] = evidence.get("requirements", {}).get(rid, {"status": "UNVERIFIED"})

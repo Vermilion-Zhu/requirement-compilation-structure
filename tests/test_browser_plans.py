@@ -886,8 +886,10 @@ description: 'Show "Saved"(role=status). This status has no accessible name.'
         plan["cases"][0]["steps"] = [
             {"op": "goto", "url": "/records/1"},
             {"op": "click", "target": {"role": "button", "name": "Edit"}},
+            {"op": "click", "target": {"role": "button", "name": "Save"}},
+            {"op": "expect", "check": "text", "target": {"role": "heading"}, "value": "Details"},
             {"op": "reload"},
-            {"op": "expect", "check": "visible", "target": {"role": "heading", "name": "Details"}},
+            {"op": "expect", "check": "text", "target": {"role": "heading"}, "value": "Details"},
         ]
         directory = self.root / "suite"
         compile_plan(self.input, directory, plan)
@@ -897,7 +899,8 @@ description: 'Show "Saved"(role=status). This status has no accessible name.'
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
                 body = ('<h1>Details</h1><button onclick="location.href=\'/records/1/edit\'">Edit</button>'
-                        if self.path == "/records/1" else "<h1>Edit record</h1>")
+                        if self.path == "/records/1" else
+                        '<h1>Edit record</h1><button onclick="document.querySelector(\'h1\').textContent=\'Details\'">Save</button>')
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.end_headers()
@@ -916,10 +919,17 @@ description: 'Show "Saved"(role=status). This status has no accessible name.'
                 thread.join(timeout=5)
         self.assertEqual(result["kind"], "ASSERTION_FAILURE", result)
         case = verification_feedback({"passed": False, "acceptance": result})["failed_cases"][0]
-        self.assertEqual(case["plan_failure"]["step"], {"number": 4, **plan["cases"][0]["steps"][-1]})
-        self.assertEqual(case["plan_failure"]["previous_step"], {"number": 3, "op": "reload"})
+        self.assertEqual(case["plan_failure"]["step"], {"number": 6, **plan["cases"][0]["steps"][-1]})
+        self.assertEqual(case["plan_failure"]["previous_step"], {"number": 5, "op": "reload"})
         self.assertEqual(case["plan_failure"]["page_path_at_error"], "/records/1/edit")
+        recent = case["plan_failure"]["recent_steps"]
+        self.assertEqual([step["op"] for step in recent], ["click", "click", "expect", "reload"])
+        self.assertEqual(recent[1]["target"], {"role": "button", "name": "Save"})
+        self.assertEqual(recent[2]["value"], "Details")
+        self.assertEqual(case["plan_failure"]["last_reload"],
+                         {"step": 5, "before": "/records/1/edit", "after": "/records/1/edit"})
         self.assertIn("getByRole('heading'", case["errors"][0]["message"])
+        self.assertIn("Edit record", case["errors"][0]["message"])
 
     @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
     def test_browser_backend_accepts_valid_markup_and_rejects_semantic_mutants(self):

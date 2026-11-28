@@ -178,8 +178,10 @@ function pagePath(page: Page): string {
 }
 
 function describeStep(step: Step, index: number) {
-  const { op, target, check, key, items, comparison, actor, scope_source } = step;
-  return { number: index + 1, op, target, check, key, items, comparison, actor, scope_source };
+  const { op, target, check, key, items, comparison, actor, scope_source, url } = step;
+  const expected = op === "expect" && !Array.isArray(step.value) ? step.value : undefined;
+  const value = typeof expected === "string" ? expected.slice(0, 240) : expected;
+  return { number: index + 1, op, target, check, key, items, comparison, actor, scope_source, url, value };
 }
 
 async function executeStep(page: Page, step: Step, variables: Record<string, string>,
@@ -260,16 +262,21 @@ export async function execute(page: Page, plan: CasePlan, declarations: Record<s
   let activeActor = plan.steps[0].actor ?? "default";
   const actorPages = new Map([[activeActor, page]]);
   const actorContexts: BrowserContext[] = [];
+  const recent = new Map<string, ReturnType<typeof describeStep>[]>();
+  const reloads = new Map<string, { step: number; before: string; after: string }>();
   try {
     for (const [index, step] of plan.steps.entries()) {
       activeActor = step.actor ?? activeActor;
       let actorPage = actorPages.get(activeActor);
+      const completed = recent.get(activeActor) ?? [];
       const location = {
         source: plan.source,
         step: describeStep(step, index),
         previous_step: index > 0 ? describeStep(plan.steps[index - 1], index - 1) : null,
         actor: activeActor === "default" ? undefined : activeActor,
         page_path_before_step: actorPage ? pagePath(actorPage) : undefined,
+        recent_steps: completed.length ? completed : undefined,
+        last_reload: reloads.get(activeActor),
       };
       // Record the active step before awaiting it so a test timeout can still report where it stopped.
       diagnostic.description = JSON.stringify(location);
@@ -283,6 +290,12 @@ export async function execute(page: Page, plan: CasePlan, declarations: Record<s
           actorPages.set(activeActor, actorPage);
         }
         await executeStep(actorPage, step, variables, declarations, applicationURL);
+        recent.set(activeActor, [...completed.slice(-3), location.step]);
+        if (step.op === "reload" && location.page_path_before_step !== undefined) {
+          reloads.set(activeActor, {
+            step: location.step.number, before: location.page_path_before_step, after: pagePath(actorPage),
+          });
+        }
       } catch (error) {
         diagnostic.description = JSON.stringify({ ...location, page_path_at_error: actorPage ? pagePath(actorPage) : undefined });
         throw error;
