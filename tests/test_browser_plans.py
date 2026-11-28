@@ -91,6 +91,63 @@ description: 'Click Save to show "Saved"(role=status) with "Undo"(role=button). 
         return {"op": "expect", "check": "record_keys", "target": {"role": "region", "name": "Results"},
                 "key": "Reference", "comparison": "ordered", "value": ["Item A", "Item B"]}
 
+    def test_status_value_assertions_read_rendered_text_without_changing_form_values(self):
+        (self.input / "requirements.yaml").write_text(
+            'id: R\ndescription: Show "Total"(role=status) and "Amount"(role=textbox).\n', encoding="utf-8")
+        raw, contracts = compile_requirements(self.input)
+        plan = self.plan()
+        plan["cases"][0]["steps"] = [{"op": "goto", "url": "/"}] + [
+            {"op": "expect", "check": "value", "value": "42", "target": target}
+            for target in ({"declaration": "UI-1"}, {"role": "status", "name": "Total"},
+                           {"role": "status"}, {"declaration": "UI-2"})]
+        [case] = validate_plan(raw, contracts, plan)
+        self.assertEqual([step["check"] for step in case["steps"][1:]], ["text", "text", "text", "value"])
+        self.assertTrue(all(step["check"] == "value" for step in plan["cases"][0]["steps"][1:]))
+        self.assertTrue(all(step["value"] == "42" for step in case["steps"][1:]))
+
+    @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
+    def test_legacy_value_assertion_accepts_rendered_status_and_rejects_a_wrong_number(self):
+        plan = self.plan()
+        first = plan["cases"][0]
+        first["steps"] = [
+            {"op": "goto", "url": "/"},
+            {"op": "expect", "check": "value", "target": {"role": "status", "name": "Total"}, "value": "42"},
+            {"op": "expect", "check": "value", "target": {"role": "textbox", "name": "Quantity"}, "value": "3"},
+        ]
+        for title, url in (("Native output", "/native"), ("Wrong number", "/wrong")):
+            variant = deepcopy(first)
+            variant["title"] = title
+            variant["steps"][0]["url"] = url
+            plan["cases"].append(variant)
+        directory = self.root / "status-suite"
+        compile_plan(self.input, directory, plan)
+        suite = BrowserSuite(directory, Path(os.environ["REACT_PLAYWRIGHT_CLI"]),
+                             channel=os.environ.get("REACT_BROWSER_CHANNEL"), max_failures=0)
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                status = ('<output aria-label="Total">42</output>' if self.path == '/native'
+                          else '<span role="status" aria-label="Total">41</span>' if self.path == '/wrong'
+                          else '<span role="status" aria-label="Total">42</span>')
+                self.wfile.write((status + '<input aria-label="Quantity" value="3">').encode("utf-8"))
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                result = suite(f"http://127.0.0.1:{server.server_port}", self.root / "status-results", 120)
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+        self.assertEqual({case["title"]: case["status"] for case in result["cases"]},
+                         {"R / Save and undo": "PASSED", "R / Native output": "PASSED", "R / Wrong number": "FAILED"})
+
     def test_click_rejects_unused_value_that_can_conflict_with_exact_selector(self):
         plan = self.plan()
         step = plan["cases"][0]["steps"][1]

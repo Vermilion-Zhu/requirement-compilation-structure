@@ -91,7 +91,8 @@ and put identity strings in value. Use comparison="members" for an unordered set
 and "ordered" for an explicit sort. Check the order after each sort action.
 Example: {"op":"expect","check":"record_keys","target":{"role":"table"},
 "key":"Reference","comparison":"ordered","value":["Order A","Order B"]}.
-Text/value/name assertions use value. Count uses a nonnegative integer value.
+Text/value/name assertions use value. Use text for rendered status outputs and value
+for form fields. Count uses a nonnegative integer value.
 Attribute assertions additionally use key, such as aria-pressed, with a string value.
 When a case fills a create/edit text field or checks its persisted value, also emit one
 expect/attribute check with key="placeholder" for its empty-field hint. Use explicit hint text
@@ -448,6 +449,12 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                 check = step.get("check")
                 if not isinstance(check, str) or check not in ASSERTIONS:
                     raise ValueError("Unknown browser assertion")
+                if check == "value":
+                    selector = step["target"]
+                    declaration = referenced_declaration(selector)
+                    role = declaration["role"] if declaration else selector.get("role")
+                    if role == "status":
+                        step["check"] = check = "text"
                 value = step.get("value")
                 if check == "count" and (type(value) is not int or value < 0):
                     raise ValueError("Count assertions need nonnegative integers")
