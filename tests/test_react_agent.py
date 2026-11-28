@@ -618,7 +618,8 @@ class ReactAgentTests(unittest.TestCase):
         artifact = self.output / "backend/dist/server.js"
         extra = self.output / "frontend/src/experiment.ts"
         failed = {**target, "status": "FAILED",
-                  "plan_failure": {"source": target["source"], "step": {"number": 2, "op": "expect"}},
+                  "plan_failure": {"source": target["source"], "step": {"number": 2, "op": "expect"},
+                                   "page_path_at_error": "/home"},
                   "errors": [{"message": "Target missing"}]}
         target_pass, guard_pass = ({**case, "status": "PASSED"} for case in (target, guard))
         checks = []
@@ -634,7 +635,9 @@ class ReactAgentTests(unittest.TestCase):
                 self.assertEqual(entry.read_text(), "bad patch")
                 self.assertTrue(extra.is_file())
                 artifact.write_text("bad build")
-                cases = [failed, guard_pass]
+                candidate = {**failed, "plan_failure": {**failed["plan_failure"], "page_path_at_error": "/editor",
+                    "route_changes": [{"from": "/home", "to": "/editor", "step": 2}]}}
+                cases = [{**guard, "status": "FAILED", "errors": [{"message": "Guard failed first in report"}]}, candidate]
             elif len(checks) == 3:
                 self.assertEqual(entry.read_text(), "regressing patch")
                 self.assertFalse(extra.exists())
@@ -674,6 +677,10 @@ class ReactAgentTests(unittest.TestCase):
         self.assertEqual(checks, [None, *([selected] * 5), None])
         trials = report["repair_trials"]
         self.assertEqual([attempt["outcome"] for attempt in trials], ["rolled_back"] * 3 + ["progress", "accepted"])
+        candidate = trials[0]["candidate_feedback"]
+        self.assertEqual(candidate["case"], "R / Target")
+        self.assertEqual(candidate["plan_failure"]["page_path_at_error"], "/editor")
+        self.assertEqual(candidate["plan_failure"]["route_changes"][0]["from"], "/home")
         self.assertEqual(trials[1]["target_status"], "PASSED")
         self.assertEqual(trials[1]["guards"][guard["selection_tag"]], "FAILED")
         self.assertEqual(trials[2]["result"], "build")
@@ -681,6 +688,8 @@ class ReactAgentTests(unittest.TestCase):
         self.assertEqual(report["case_repairs"][target["selection_tag"]]["failed_checks"], 3)
         self.assertEqual(len(model.requests), 6)
         self.assertIn("rolled_back", model.requests[2][-1]["content"])
+        self.assertIn('"/editor"', model.requests[2][-1]["content"])
+        self.assertIn('"/home"', model.requests[2][-1]["content"])
         self.assertTrue(report["behavior_verified"])
 
     @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")

@@ -93,6 +93,7 @@ Example: {"op":"expect","check":"record_keys","target":{"role":"table"},
 "key":"Reference","comparison":"ordered","value":["Order A","Order B"]}.
 Text/value/name assertions use value. Use text for rendered status outputs and value
 for form fields. Count uses a nonnegative integer value.
+For authored multiline content, keep the full value with line breaks in one text or contains_text check.
 Attribute assertions additionally use key, such as aria-pressed, with a string value.
 When a case fills a create/edit text field or checks its persisted value, also emit one
 expect/attribute check with key="placeholder" for its empty-field hint. Use explicit hint text
@@ -521,6 +522,40 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
     return cases
 
 
+def preserve_multiline_content(steps: list[dict]) -> list[dict]:
+    """Check the full rendered value when a plan splits a submitted value into line lookups."""
+    entered = {}
+    checked = []
+    index = 0
+    while index < len(steps):
+        step = steps[index]
+        text = step.get("value")
+        if step["op"] == "fill" and "\n" in text:
+            lines = tuple(text.replace("\r\n", "\n").split("\n"))
+            if all(lines):
+                entered[lines] = text
+        scope = step.get("target", {}).get("within")
+        if (scope and step["op"] == "expect" and step.get("check") == "visible"
+                and (first := step["target"].get("text"))):
+            for lines in sorted(entered, key=len, reverse=True):
+                if lines[0] != first:
+                    continue
+                expected = [{"op": "expect", "check": "visible", "target": {"text": line, "within": scope}}
+                            for line in lines]
+                if steps[index:index + len(lines)] == expected:
+                    checked.append({"op": "expect", "check": "contains_text", "target": scope,
+                                    "value": entered[lines]})
+                    index += len(lines)
+                    break
+            else:
+                checked.append(step)
+                index += 1
+            continue
+        checked.append(step)
+        index += 1
+    return checked
+
+
 def guard_view_transitions(case: dict, declarations: dict) -> None:
     """Keep a source-declared view container observable when its navigation selects a view."""
     navigations = {uid: item["view_container"] for uid, item in declarations.items() if "view_container" in item}
@@ -566,6 +601,7 @@ def compile_plan(requirements: Path, output: Path, plan: dict, *, require_covera
         raise ValueError("A compiled test suite needs at least one valid case")
     declarations = resolve_names(raw, contracts, plan.get("name_resolutions", {}))
     for case in cases:
+        case["steps"] = preserve_multiline_content(case["steps"])
         guard_view_transitions(case, declarations)
         identity = json.dumps([case["scenario_id"], case["title"]], ensure_ascii=False)
         case["selection_tag"] = "@arc-" + sha256(identity.encode("utf-8")).hexdigest()

@@ -216,8 +216,19 @@ async function executeStep(page: Page, step: Step, variables: Record<string, str
         case "visible": await expect(locator).toBeVisible(); break;
         case "hidden": await expect(locator).toBeHidden(); break;
         case "count": await expect(locator).toHaveCount(value as number); break;
-        case "text": await expect(locator).toHaveText(value as string); break;
-        case "contains_text": await expect(locator).toContainText(value as string); break;
+        case "text":
+        case "contains_text": {
+          const expected = value as string;
+          const exact = step.check === "text";
+          if (expected.includes("\n")) {
+            const lines = expected.replace(/\r\n/g, "\n").split("\n").map(escapeRegExp).join("\\r?\\n");
+            const pattern = exact ? new RegExp(`^${lines}$`) : new RegExp(`(?:^|\\n)${lines}(?:\\n|$)`);
+            await expect(locator).toBeVisible();
+            await expect(locator).toHaveText(pattern, { useInnerText: true });
+          } else if (exact) await expect(locator).toHaveText(expected);
+          else await expect(locator).toContainText(expected);
+          break;
+        }
         case "not_contains_text":
           if (step.scope_source) await expect(locator).toHaveCount(1);
           await expect(locator).not.toContainText(value as string);

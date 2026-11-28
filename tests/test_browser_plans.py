@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -147,6 +148,92 @@ description: 'Click Save to show "Saved"(role=status) with "Undo"(role=button). 
                 thread.join(timeout=5)
         self.assertEqual({case["title"]: case["status"] for case in result["cases"]},
                          {"R / Save and undo": "PASSED", "R / Native output": "PASSED", "R / Wrong number": "FAILED"})
+
+    def multiline_plan(self):
+        plan = self.plan()
+        first = plan["cases"][0]
+        body = {"role": "region", "name": "Saved item"}
+        first["steps"] = [
+            {"op": "goto", "url": "/"},
+            {"op": "fill", "target": {"role": "textbox", "name": "Content"}, "value": "First line\nSecond line"},
+            {"op": "click", "target": {"role": "button", "name": "Save"}},
+            {"op": "expect", "check": "visible", "target": {"text": "First line", "within": body}},
+            {"op": "expect", "check": "visible", "target": {"text": "Second line", "within": body}},
+        ]
+        return plan
+
+    def test_compiler_checks_submitted_multiline_content_as_one_value(self):
+        plan = self.multiline_plan()
+        first = plan["cases"][0]
+        unrelated = deepcopy(first)
+        unrelated["title"] = "Independent labels"
+        unrelated["steps"][-1]["target"]["within"] = {"role": "region", "name": "Other item"}
+        plan["cases"].append(unrelated)
+        directory = self.root / "lines"
+        report = compile_plan(self.input, directory, plan)
+        self.assertEqual([c["step_count"] for c in report["cases"]], [4, 5])
+        spec = (directory / "acceptance.spec.ts").read_text("utf-8")
+        cases = spec.split("const cases: CasePlan[] = ", 1)[1].split(";\nconst declarations", 1)[0]
+        matches = json.loads(cases)
+        self.assertEqual(matches[0]["steps"][-1], {
+            "op": "expect", "check": "contains_text",
+            "target": {"role": "region", "name": "Saved item"}, "value": "First line\nSecond line",
+        })
+
+    @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
+    def test_multiline_assertion_checks_visible_order_and_line_breaks(self):
+        plan = self.multiline_plan()
+        first = plan["cases"][0]
+        plan["cases"] = []
+        for mode in ("pre-wrap", "br", "flat", "reversed"):
+            variant = deepcopy(first)
+            variant["title"] = mode
+            variant["steps"][0]["url"] = "/" + mode
+            plan["cases"].append(variant)
+        directory = self.root / "lines-browser"
+        compile_plan(self.input, directory, plan)
+        suite = BrowserSuite(directory, Path(os.environ["REACT_PLAYWRIGHT_CLI"]),
+                             channel=os.environ.get("REACT_BROWSER_CHANNEL"), max_failures=0)
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                mode = self.path.removeprefix("/")
+                self.wfile.write(f"""
+<textarea aria-label="Content"></textarea><button id="save">Save</button>
+<section aria-label="Saved item" hidden><h2>Entry title</h2><div id="body"></div></section>
+<script>
+document.querySelector('#save').onclick = () => {{
+  const body = document.querySelector('#body');
+  const value = document.querySelector('textarea').value;
+  const lines = value.split('\\n');
+  if ({mode!r} === 'br') body.append(lines[0], document.createElement('br'), lines[1]);
+  else {{
+    body.style.whiteSpace = 'pre-wrap';
+    body.textContent = {mode!r} === 'flat' ? lines.join(' ') :
+      {mode!r} === 'reversed' ? lines.reverse().join('\\n') : value;
+  }}
+  body.parentElement.hidden = false;
+}};
+</script>
+""".encode("utf-8"))
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                result = suite(f"http://127.0.0.1:{server.server_port}", self.root / "lines-browser-results", 120)
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+        self.assertEqual({case["title"]: case["status"] for case in result["cases"]},
+                         {"R / pre-wrap": "PASSED", "R / br": "PASSED",
+                          "R / flat": "FAILED", "R / reversed": "FAILED"})
 
     def test_click_rejects_unused_value_that_can_conflict_with_exact_selector(self):
         plan = self.plan()

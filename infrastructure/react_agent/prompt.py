@@ -16,7 +16,8 @@ interchangeable. Give each record its own visible identity and controls. Apply s
 requirements to the visible record or amount order within the specified collection.
 Match removal to the requested collection and preserve access through other required views.
 Associate form labels with controls using explicit htmlFor/id pairs, keeping field
-names independent of their current values, including prefilled multiline inputs.
+names independent of their current values. Preserve stored multiline text and render
+it as one readable body with its line breaks, for example with white-space: pre-wrap.
 For a text entry control with an explicitly specified name that is also a useful
 empty-field hint, keep its associated accessible label and use the same string
 as the native input or textarea placeholder in both creation and edit views.
@@ -35,8 +36,9 @@ failures for application repair. The controller chooses which frozen cases to ru
 A focused pass is local evidence; full frozen acceptance completes the run.
 Continue with other reported failures when a case is deferred. The final suite includes it.
 Use verify to replay a frozen failure after a repair. When repair_focus is supplied,
-work on that case using failed_cases.plan_failure. Use repair_trial to see which
-changes were retained. Investigate unexpected route_changes before moving controls.
+work on that case using failed_cases.plan_failure. For workflows that resume after
+navigation or reload, trace the persisted write and restore across both views before
+moving controls. Use repair_trial to compare the rejected candidate and the restored app.
 Move on from deferred cases. Use a probe to isolate failures the replay cannot explain.
 
 Return a JSON object with progress (a brief string) and actions (an ordered array).

@@ -344,8 +344,16 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                  "result": evidence.get("kind", result.get("stage"))}
         if outcome == "rolled_back":
             restore_trial()
-            probe = verification_feedback(result)
-            event["candidate_feedback"] = probe.get("first_failure") or probe.get("diagnostics")
+            failed_candidate = next((case for case in [target, *(observed.get(tag, {}) for tag in trial["guards"])]
+                                     if case.get("status") == "FAILED"), None)
+            candidate_result = result
+            if failed_candidate and evidence.get("kind") == "ASSERTION_FAILURE":
+                candidate_result = {**result, "acceptance": {**evidence, "cases": [failed_candidate]}}
+            probe = verification_feedback(candidate_result)
+            feedback = probe.get("first_failure") or probe.get("diagnostics")
+            if probe.get("first_failure") and failed_candidate and failed_candidate.get("plan_failure"):
+                feedback["plan_failure"] = failed_candidate["plan_failure"]
+            event["candidate_feedback"] = feedback
         else:
             trial["settled"] = True
         report.setdefault("repair_trials", []).append(event)
