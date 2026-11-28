@@ -5,6 +5,7 @@ type Target = { role?: string; name?: string; text?: string; declaration?: strin
   bindings?: Record<string, string> };
 type Step = { op: string; target?: Target; value?: string | number | string[]; key?: string; url?: string; actor?: string;
   check?: string; items?: Target | Target[];
+  scope_evidence?: { source: string; clause: string };
   comparison?: "members" | "ordered" | "nondecreasing" | "nonincreasing" };
 type Declaration = { id: string; role: string; label: string; container?: string;
   default_accessible_name?: string; resolved_accessible_name?: string; role_alternatives?: string[] };
@@ -177,8 +178,8 @@ function pagePath(page: Page): string {
 }
 
 function describeStep(step: Step, index: number) {
-  const { op, target, check, key, items, comparison, actor } = step;
-  return { number: index + 1, op, target, check, key, items, comparison, actor };
+  const { op, target, check, key, items, comparison, actor, scope_evidence } = step;
+  return { number: index + 1, op, target, check, key, items, comparison, actor, scope_evidence };
 }
 
 async function executeStep(page: Page, step: Step, variables: Record<string, string>,
@@ -215,7 +216,10 @@ async function executeStep(page: Page, step: Step, variables: Record<string, str
         case "count": await expect(locator).toHaveCount(value as number); break;
         case "text": await expect(locator).toHaveText(value as string); break;
         case "contains_text": await expect(locator).toContainText(value as string); break;
-        case "not_contains_text": await expect(locator).not.toContainText(value as string); break;
+        case "not_contains_text":
+          if (step.scope_evidence) await expect(locator).toHaveCount(1);
+          await expect(locator).not.toContainText(value as string);
+          break;
         case "value": await expect(locator).toHaveValue(value as string); break;
         case "record_keys": {
           const keys = (step.value as string[]).map(key => interpolate(key, variables).replace(/\s+/g, " ").trim());

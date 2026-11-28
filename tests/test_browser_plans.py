@@ -168,6 +168,110 @@ description: 'Click Save to show "Saved"(role=status) with "Undo"(role=button). 
                 self.assertEqual(case["steps"][3]["target"], {"declaration": "UI-2"})
                 self.assertEqual(target["within"], owner)
 
+    def source_scoped_exclusion(self):
+        requirements = {"id": "ROOT",
+            "description": '"Primary post"(role=region) and "Reply"(role=region) each have a "Discussion"(role=region).',
+            "children": [{"id": "R", "scenarios": [{"id": "S", "steps": [
+                {"id": "S1", "Then": "The reply displays the note; Primary post's Discussion does not contain the reply note."}
+            ]}]}]}
+        (self.input / "requirements.yaml").write_text(yaml.safe_dump(requirements), encoding="utf-8")
+        raw, contracts = compile_requirements(self.input)
+        ids = {item["label"]: item["id"] for item in contracts["ui_declarations"]}
+        plan = {"cases": [{"requirement_id": "R", "title": "Keep discussions separate",
+                          "source": "requirements.yaml#/children/0/scenarios/0", "steps": [
+            {"op": "goto", "url": "/"},
+            {"op": "expect", "check": "contains_text", "value": "Reply note",
+             "target": {"declaration": ids["Discussion"], "within": {"declaration": ids["Reply"]}}},
+            {"op": "expect", "check": "not_contains_text", "value": "Reply note",
+             "target": {"declaration": ids["Discussion"]}},
+        ]}]}
+        return raw, contracts, plan, ids
+
+    def test_exclusion_is_bound_to_the_owner_in_its_source_even_for_a_cross_requirement_declaration(self):
+        raw, contracts, plan, ids = self.source_scoped_exclusion()
+        [case] = validate_plan(raw, contracts, plan, require_coverage=False)
+        self.assertEqual(case["steps"][1]["target"]["within"], {"declaration": ids["Reply"]})
+        self.assertEqual(case["steps"][2]["target"]["within"], {"role": "region", "name": "Primary post"})
+        [again] = validate_plan(raw, contracts, {"cases": [case]}, require_coverage=False)
+        self.assertEqual(again, case)
+        target = plan["cases"][0]["steps"][2]["target"]
+        self.assertNotIn("within", target)
+        target["within"] = {"declaration": ids["Reply"]}
+        with self.assertRaisesRegex(ValueError, "Primary post"):
+            validate_plan(raw, contracts, plan, require_coverage=False)
+
+        del target["within"]
+        duplicate = deepcopy(plan["cases"][0]["steps"][2])
+        duplicate["value"] = "Unrelated text"
+        plan["cases"][0]["steps"].append(duplicate)
+        [ambiguous] = validate_plan(raw, contracts, plan, require_coverage=False)
+        self.assertTrue(all("within" not in step["target"] for step in ambiguous["steps"][2:]))
+
+    def test_booking_scope_is_derived_only_when_the_expected_outcome_names_it(self):
+        source = "requirements.yaml#/scenarios/0"
+        requirements = {
+            "id": "R", "description": '"Booking summary"(role=region) and "Services"(role=list) are present.',
+            "scenarios": [{"id": "S", "steps": [{"id": "S1", "Then":
+                "Within Booking summary, Services must not contain the removed extra."}]}],
+        }
+        plan = {"cases": [{"requirement_id": "R", "title": "Removed extra", "source": source, "steps": [
+            {"op": "goto", "url": "/"},
+            {"op": "expect", "check": "not_contains_text", "value": "Removed extra",
+             "target": {"role": "list", "name": "Services"}},
+        ]}]}
+        for proof in (True, False):
+            if not proof:
+                requirements["scenarios"][0]["steps"][0]["Then"] = "Services must not contain the removed extra."
+            (self.input / "requirements.yaml").write_text(yaml.safe_dump(requirements), encoding="utf-8")
+            raw, contracts = compile_requirements(self.input)
+            [case] = validate_plan(raw, contracts, plan)
+            scope = case["steps"][1]["target"].get("within")
+            self.assertEqual(scope, {"role": "region", "name": "Booking summary"} if proof else None)
+
+    @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
+    def test_scoped_exclusion_rejects_missing_or_mixed_threads_in_the_browser(self):
+        _, _, plan, _ = self.source_scoped_exclusion()
+        template = plan["cases"].pop()
+        for name in ("separate", "missing", "mixed"):
+            case = deepcopy(template)
+            case["title"] = name
+            case["steps"][0]["url"] = "/" + name
+            plan["cases"].append(case)
+        directory = self.root / "exclusion-suite"
+        compile_plan(self.input, directory, plan, require_coverage=False)
+        suite = BrowserSuite(directory, Path(os.environ["REACT_PLAYWRIGHT_CLI"]),
+                             channel=os.environ.get("REACT_BROWSER_CHANNEL"), max_failures=0)
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                primary = {"/separate": '<section aria-label="Discussion">Public note</section>',
+                           "/missing": "", "/mixed": '<section aria-label="Discussion">Reply note</section>'}.get(self.path, "")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write((f'<section aria-label="Primary post">{primary}</section>'
+                                  '<section aria-label="Reply"><section aria-label="Discussion">Reply note'
+                                  '</section></section>').encode())
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                result = suite(f"http://127.0.0.1:{server.server_port}", self.root / "exclusion-results", 120)
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+        results = {case["title"]: case for case in result["cases"]}
+        self.assertEqual({name: item["status"] for name, item in results.items()},
+                         {"R / separate": "PASSED", "R / missing": "FAILED", "R / mixed": "FAILED"},
+                         results["R / separate"]["errors"])
+        self.assertIn("toHaveCount", results["R / missing"]["errors"][0]["message"])
+        self.assertEqual(results["R / mixed"]["plan_failure"]["step"]["scope_evidence"]["source"],
+                         "requirements.yaml#/children/0/scenarios/0/steps/0/Then")
+
     @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
     def test_same_name_navigation_buttons_can_coexist_and_open_the_correct_view(self):
         description = ('"Primary navigation"(role=navigation) offers "History"(role=button). '

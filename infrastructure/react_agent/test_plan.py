@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import re
 
-from infrastructure.react_agent.requirements import compile_requirements, resolve_source
+from infrastructure.react_agent.requirements import CONTAINER_ROLES, compile_requirements, resolve_source
 from infrastructure.react_agent.provenance import fingerprint
 from infrastructure.utils.files import save_json, save_text
 
@@ -17,6 +17,12 @@ ASSERTIONS = {"visible", "hidden", "count", "text", "contains_text", "not_contai
               "accessible_name", "record_keys", "relative_order", "numeric_order"}
 VARIABLE = re.compile(r"\$\{([\w.]+)\}")
 DECLARATION_SLOT = re.compile(r"\{([^{}]+)\}")
+EXCLUSION_CLAUSES = tuple(re.compile(expression, re.I | re.M) for expression in (
+    r"(?:^|[.;]\s+)\s*(?P<owner>[^;\r\n.!?]+?)['’]s\s+"
+    r"(?P<child>[^;\r\n.!?]+?)\s+(?:does|do|must)\s+not\s+contain\b",
+    r"(?:^|[.;]\s+)\s*(?:within|inside)\s+(?P<owner>[^,;\r\n.!?]+?),\s*"
+    r"(?P<child>[^;\r\n.!?]+?)\s+(?:does|do|must)\s+not\s+contain\b",
+))
 
 PLAN_INSTRUCTIONS = """Compile original website requirements into executable browser-test plans.
 Return {"cases":[{"requirement_id":"...","source":"requirements.yaml#/...",
@@ -147,7 +153,7 @@ def resolve_names(raw: dict, contracts: dict, resolutions: dict) -> dict:
     return declarations
 
 
-def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=True) -> list[dict]:
+def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=True, _annotate_scope=False) -> list[dict]:
     if not isinstance(plan, dict):
         raise ValueError("A browser-test plan must be an object")
     cases = deepcopy(plan.get("cases"))
@@ -159,9 +165,12 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
     declarations = resolve_names(raw, contracts, plan.get("name_resolutions", {}))
     seen = set()
     literals = {}
+    named_containers = {}
     for declaration in declarations.values():
         label = declaration.get("resolved_accessible_name", declaration.get("default_accessible_name", declaration["label"]))
         if not DECLARATION_SLOT.search(label):
+            if declaration["role"] in CONTAINER_ROLES and not declaration.get("template"):
+                named_containers.setdefault(declaration["label"].casefold(), set()).add((declaration["role"], label))
             for role in [declaration["role"], *declaration.get("role_alternatives", [])]:
                 key = (declaration["requirement_id"], role, label)
                 literals.setdefault(key, []).append(declaration)
@@ -187,6 +196,63 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
             if len(scope_owners(value.get("within"), containers)) != 1:
                 allowed = ", ".join(f'{declared_name(item)} ({item["id"]})' for item in containers)
                 raise ValueError(f"Select one declared container with within for {declaration['label']!r}: {allowed}")
+
+    def source_exclusions(scenario_id):
+        """Read only explicit parent-scoped exclusions in the scenario's expected outcomes."""
+        scenario = resolve_source(raw, scenario_id)
+        exclusions = {}
+        source_steps = scenario.get("steps") if isinstance(scenario, dict) else None
+        for offset, source_step in enumerate(source_steps if isinstance(source_steps, list) else []):
+            then = source_step.get("Then") if isinstance(source_step, dict) else None
+            if not isinstance(then, str):
+                continue
+            for pattern in EXCLUSION_CLAUSES:
+                for match in pattern.finditer(then):
+                    owner, child = (match[key].strip(' "`“”').casefold() for key in ("owner", "child"))
+                    for role, label in sorted(named_containers.get(owner, ())):
+                        exclusions.setdefault(child, {})[(role, label)] = {
+                            "source": f"{scenario_id}/steps/{offset}/Then",
+                            "clause": match[0].lstrip(".; "),
+                        }
+        return exclusions
+
+    def exclusion_label(step):
+        if not isinstance(step, dict) or step.get("op") != "expect" or step.get("check") != "not_contains_text":
+            return None
+        selector = step.get("target")
+        if not isinstance(selector, dict):
+            return None
+        uid = selector.get("declaration")
+        declaration = declarations.get(uid) if isinstance(uid, str) else None
+        role = declaration["role"] if declaration else selector.get("role")
+        label = declaration["label"] if declaration else selector.get("name")
+        if not isinstance(role, str) or role not in CONTAINER_ROLES or not isinstance(label, str):
+            return None
+        return label.casefold()
+
+    def bind_exclusion(step, choices, scenario_id, index):
+        selector = step["target"]
+        label = exclusion_label(step)
+        if not choices:
+            return None
+        scope = selector.get("within")
+        if "within" not in selector and len(choices) == 1:
+            owner = next(iter(choices))
+            selector["within"] = {"role": owner[0], "name": owner[1]}
+        else:
+            scope_id = scope.get("declaration") if isinstance(scope, dict) else None
+            parent = declarations.get(scope_id) if isinstance(scope_id, str) else None
+            if parent:
+                owner = (parent["role"], declared_name(parent))
+            elif isinstance(scope, dict) and isinstance(scope.get("role"), str) and isinstance(scope.get("name"), str):
+                owner = (playwright_role(scope["role"]), scope["name"])
+            else:
+                owner = None
+            if owner not in choices:
+                expected = ", ".join(repr(name) for _, name in choices)
+                raise ValueError(f"{scenario_id}, step {index}: exclusion for {label!r} must use within "
+                                 f"for the parent named in the source: {expected}.")
+        return choices[owner]
 
     def target(value, variables, used, rid):
         if not isinstance(value, dict):
@@ -316,6 +382,12 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
         unique_names = {name for name, item in variables.items() if item.get("unique")}
         supplied_variables = set()
         assertions = 0
+        exclusions = source_exclusions(scenario_id)
+        if exclusions:
+            targeted_labels = [exclusion_label(step) for step in steps]
+            # Repeated assertions about the same child cannot be paired by its name alone.
+            exclusions = {label: evidence for label, evidence in exclusions.items()
+                          if targeted_labels.count(label) == 1}
         for index, step in enumerate(steps, 1):
             operation = step.get("op") if isinstance(step, dict) else None
             if not isinstance(operation, str) or operation not in ACTIONS:
@@ -338,6 +410,8 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                 fields.add("items")
             if set(step) - fields:
                 raise ValueError("Unknown browser-step options")
+            choices = exclusions.get(exclusion_label(step)) if exclusions else None
+            scope_evidence = bind_exclusion(step, choices, scenario_id, index) if choices else None
             if step["op"] == "goto":
                 url = step.get("url")
                 if not isinstance(url, str) or not url.startswith("/") or url.startswith("//") or "\\" in url:
@@ -416,6 +490,8 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
             missing = set(VARIABLE.findall(json.dumps(step, ensure_ascii=False))) - variables.keys()
             if missing:
                 raise ValueError("Undefined case variables: " + ", ".join(sorted(missing)))
+            if _annotate_scope and scope_evidence:
+                step["scope_evidence"] = scope_evidence
         if not assertions:
             raise ValueError("Each case needs an executable assertion")
         case["ui_checks"] = sorted(used)
@@ -432,7 +508,7 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
 def compile_plan(requirements: Path, output: Path, plan: dict, *, require_coverage=True) -> dict:
     """Produce code and its evidence manifest from the same validated case objects."""
     raw, contracts = compile_requirements(requirements)
-    cases = validate_plan(raw, contracts, plan, require_coverage=require_coverage)
+    cases = validate_plan(raw, contracts, plan, require_coverage=require_coverage, _annotate_scope=True)
     if not cases:
         raise ValueError("A compiled test suite needs at least one valid case")
     for case in cases:
