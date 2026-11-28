@@ -118,6 +118,103 @@ description: 'Click Save to show "Saved"(role=status) with "Undo"(role=button). 
         with self.assertRaisesRegex(ValueError, "declared container"):
             validate_plan(raw, contracts, plan)
 
+    def test_navigation_lists_keep_both_named_owners_without_leaking_past_the_list(self):
+        description = (
+            '"Primary navigation"(role=navigation) offers "Overview"(role=link), "History"(role=button). '
+            '"Activity navigation"(role=navigation) offers Summary, "History"(role=button), Tags, '
+            '"Responses"(role=button), and "Votes"(role=button), marking the selected item. '
+            'Elsewhere use "Dismiss"(role=button).'
+        )
+        (self.input / "requirements.yaml").write_text(yaml.safe_dump({"id": "R", "description": description}),
+                                                     encoding="utf-8")
+        raw, contracts = compile_requirements(self.input)
+        declarations = {item["label"]: item for item in contracts["ui_declarations"]}
+        primary = declarations["Primary navigation"]["id"]
+        activity = declarations["Activity navigation"]["id"]
+        self.assertEqual([owner["container"] for owner in declarations["History"]["container_options"]],
+                         [primary, activity])
+        self.assertEqual(declarations["Overview"]["container"], primary)
+        self.assertEqual(declarations["Responses"]["container"], activity)
+        self.assertEqual(declarations["Votes"]["container"], activity)
+        self.assertNotIn("container", declarations["Dismiss"])
+        plan = self.plan()
+        history = {"declaration": declarations["History"]["id"]}
+        plan["cases"][0]["steps"] = [
+            {"op": "goto", "url": "/"},
+            {"op": "expect", "check": "visible", "target": history},
+        ]
+        for scope in (None, {"role": "navigation", "name": "Unrelated navigation"}):
+            with self.subTest(scope=scope), self.assertRaisesRegex(ValueError, "Primary navigation.*Activity navigation"):
+                if scope is None:
+                    history.pop("within", None)
+                else:
+                    history["within"] = scope
+                validate_plan(raw, contracts, plan)
+        for owner in (primary, activity):
+            with self.subTest(owner=owner):
+                history["within"] = {"declaration": owner}
+                validate_plan(raw, contracts, plan)
+        plan["cases"][0]["steps"][1]["target"] = {"role": "button", "name": "History"}
+        with self.assertRaisesRegex(ValueError, "Primary navigation.*Activity navigation"):
+            validate_plan(raw, contracts, plan)
+
+    def test_matching_explicit_owner_is_redundant_for_a_declaration(self):
+        plan = self.plan()
+        target = plan["cases"][0]["steps"][3]["target"]
+        for owner in ({"declaration": "UI-1"}, {"role": "status", "name": "Saved"}):
+            with self.subTest(owner=owner):
+                target["within"] = owner
+                [case] = validate_plan(self.raw, self.contracts, plan)
+                self.assertEqual(case["steps"][3]["target"], {"declaration": "UI-2"})
+                self.assertEqual(target["within"], owner)
+
+    @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
+    def test_same_name_navigation_buttons_can_coexist_and_open_the_correct_view(self):
+        description = ('"Primary navigation"(role=navigation) offers "History"(role=button). '
+                       '"Activity navigation"(role=navigation) offers Summary, "History"(role=button).')
+        (self.input / "requirements.yaml").write_text(yaml.safe_dump({"id": "R", "description": description}),
+                                                     encoding="utf-8")
+        _, contracts = compile_requirements(self.input)
+        ids = {item["label"]: item["id"] for item in contracts["ui_declarations"]}
+        scopes = {name: {"declaration": ids["History"], "within": {"declaration": ids[name + " navigation"]}}
+                  for name in ("Primary", "Activity")}
+        plan = self.plan()
+        plan["cases"][0]["steps"] = [
+            {"op": "goto", "url": "/"},
+            {"op": "expect", "check": "visible", "target": scopes["Primary"]},
+            {"op": "click", "target": scopes["Activity"]},
+            {"op": "expect", "check": "visible", "target": {"role": "heading", "name": "Activity history"}},
+            {"op": "expect", "check": "visible", "target": scopes["Primary"]},
+        ]
+        directory = self.root / "navigation-scope"
+        compile_plan(self.input, directory, plan)
+        suite = BrowserSuite(directory, Path(os.environ["REACT_PLAYWRIGHT_CLI"]),
+                             channel=os.environ.get("REACT_BROWSER_CHANNEL"))
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                view = "Activity history" if self.path == "/activity" else "Primary view"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(('<nav aria-label="Primary navigation"><button onclick="location.href=\'/primary\'">'
+                                  'History</button></nav><nav aria-label="Activity navigation">'
+                                  '<button onclick="location.href=\'/activity\'">History</button></nav>'
+                                  f'<h1>{view}</h1>').encode())
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                result = suite(f"http://127.0.0.1:{server.server_port}", self.root / "navigation-results", 90)
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+        self.assertTrue(result["passed"], result)
+
     def test_only_explicit_role_alternatives_are_available_to_declaration_targets(self):
         (self.input / "requirements.yaml").write_text(yaml.safe_dump({"id": "R", "description":
             'Click the "{destination}"(role=button) parent action, for which an equivalent link is also permitted. '

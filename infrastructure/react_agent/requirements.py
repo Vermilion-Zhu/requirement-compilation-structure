@@ -15,6 +15,11 @@ DECLARED_ROLE = re.compile(r'["“`]([^"”`\n]+)["”`]\s*(?:\(\s*role\s*=\s*([
 EQUIVALENT_ROLE = re.compile(r"(?:\s+parent action)?\s*,?\s*(?:for which an equivalent (link|button) is also permitted"
                              r"|or (?:its|the) allowed equivalent (link|button))\b", re.I)
 CONTAINER_ROLES = {"status", "alert", "dialog", "form", "navigation", "menu", "region", "group", "list", "listitem", "row"}
+NAVIGATION_ACTIONS = {"button", "link", "tab", "menuitem", "menuitemcheckbox", "menuitemradio"}
+UNANNOTATED_MENU_ITEM = r'(?:[A-Z][\w /&-]*|["“`][^"”`\n]+["”`])'
+NAVIGATION_LIST_START = re.compile(r"\s+offers\s+(?:" + UNANNOTATED_MENU_ITEM + r"\s*,\s*)*(?:and\s+)?")
+NAVIGATION_LIST_CONTINUATION = re.compile(
+    r"(?:\s*,\s*(?:" + UNANNOTATED_MENU_ITEM + r"\s*,\s*)*(?:and\s+)?|\s+and\s+)")
 
 
 def resolve_source(root: dict, source: str):
@@ -60,6 +65,7 @@ def ui_declarations(contracts: list[dict]) -> list[dict]:
             for text, pointer in strings(value, contract["source"] + "/" + escaped):
                 previous = None
                 group = None
+                navigation = None
                 for match in DECLARED_ROLE.finditer(text):
                     role = (match.group(2) or match.group(3)).lower()
                     label = match.group(1)
@@ -88,7 +94,17 @@ def ui_declarations(contracts: list[dict]) -> list[dict]:
                         within = (re.fullmatch(r",\s*", connector) and
                                   re.search(r"(?:^|[.!?]\s+)\s*(?:within|inside)\s+$",
                                             text[:previous_match.start()], re.I))
-                        if parent["role"] in CONTAINER_ROLES and (
+                        if role in NAVIGATION_ACTIONS and parent["role"] == "navigation" and NAVIGATION_LIST_START.fullmatch(connector):
+                            navigation = (previous_match, parent)
+                        elif role not in NAVIGATION_ACTIONS or not NAVIGATION_LIST_CONTINUATION.fullmatch(connector):
+                            navigation = None
+                        if navigation:
+                            anchor, owner = navigation
+                            group = None
+                            edges.setdefault(declaration["id"], {})[owner["id"]] = {
+                                "container_evidence": text[anchor.start():match.end()],
+                                "container_source": pointer}
+                        elif parent["role"] in CONTAINER_ROLES and (
                                 re.fullmatch(r"\s+(?:with|containing)\s+", connector, re.I) or within):
                             group = (previous_match, parent, role) if not within else None
                             edges.setdefault(declaration["id"], {})[parent["id"]] = {
@@ -112,6 +128,9 @@ def ui_declarations(contracts: list[dict]) -> list[dict]:
             cursor = parents.get(cursor)
         if parent is not None and cursor is None:
             declaration.update(container=parent, **edges[child][parent])
+        elif len(edges.get(child, {})) > 1:
+            declaration["container_options"] = [
+                {"container": option, **evidence} for option, evidence in edges[child].items() if option != child]
     return declarations
 
 

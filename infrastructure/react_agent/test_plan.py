@@ -58,7 +58,8 @@ considers either within the same scope. Keep each record action scoped to its ow
 row/item and each notification action under the original named feedback. For a
 removal, assert absence in the specified collection. Check unrelated views separately.
 Declaration targets omit name. If a declaration already supplies container, omit within
-and let the backend apply that ownership. Use within for originally unspecified ownership.
+and let the backend apply that ownership. If it supplies container_options, select the
+intended original container with within. Use within for originally unspecified ownership.
 To target an action inside one record in a declared collection, use the exact action
 role/name and nest the named record under that same collection in the within chain.
 Declaration templates such as {title} use the case variable named title.
@@ -165,6 +166,28 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                 key = (declaration["requirement_id"], role, label)
                 literals.setdefault(key, []).append(declaration)
 
+    def declared_name(declaration):
+        return declaration.get("resolved_accessible_name", declaration.get("default_accessible_name", declaration["label"]))
+
+    def scope_owners(scope, owners):
+        """Match only source-linked owners actually named by the locator chain."""
+        matches = set()
+        while isinstance(scope, dict):
+            for owner in owners:
+                if (scope.get("declaration") == owner["id"]
+                        or (playwright_role(scope.get("role")), scope.get("name")) == (owner["role"], declared_name(owner))):
+                    matches.add(owner["id"])
+            scope = scope.get("within")
+        return matches
+
+    def require_scope_choice(value, declaration):
+        options = declaration.get("container_options", [])
+        if options:
+            containers = [declarations[option["container"]] for option in options]
+            if len(scope_owners(value.get("within"), containers)) != 1:
+                allowed = ", ".join(f'{declared_name(item)} ({item["id"]})' for item in containers)
+                raise ValueError(f"Select one declared container with within for {declaration['label']!r}: {allowed}")
+
     def target(value, variables, used, rid):
         if not isinstance(value, dict):
             raise ValueError("A UI action needs a target")
@@ -185,16 +208,11 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                 scope = value.get("within")
                 if "container" in declared and "within" in value:
                     parent = declarations[declared["container"]]
-                    parent_name = parent.get("resolved_accessible_name",
-                                             parent.get("default_accessible_name", parent["label"]))
-                    while isinstance(scope, dict):
-                        if (scope.get("declaration") == parent["id"]
-                                or (playwright_role(scope.get("role")), scope.get("name")) == (parent["role"], parent_name)):
-                            break
-                        scope = scope.get("within")
-                    else:
+                    parent_name = declared_name(parent)
+                    if not scope_owners(scope, [parent]):
                         raise ValueError(f"Target scope disagrees with the declared container for {label!r}: "
                                          f"include {parent['role']} {parent_name!r} ({parent['id']}) in the within chain.")
+                require_scope_choice(value, declared)
                 if ("container" in declared or declared.get("role_alternatives")) and "within" not in value:
                     value["declaration"] = declared["id"]
                     del value["role"], value["name"]
@@ -204,8 +222,19 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
             if not isinstance(uid, str) or uid not in declarations:
                 raise ValueError("Unknown UI declaration")
             declaration = declarations[uid]
-            if "name" in value or ("within" in value and declaration.get("container")):
+            if "name" in value:
                 raise ValueError("Declared names and ownership come from the compiled contract: " + json.dumps(value))
+            if "within" in value and (owner := declaration.get("container")):
+                parent = declarations[owner]
+                name = declared_name(parent)
+                scope = value["within"]
+                if scope == {"declaration": owner} or (
+                        not parent.get("template") and scope == {"role": parent["role"], "name": name}):
+                    del value["within"]
+                else:
+                    raise ValueError(f"Declared names and ownership come from the compiled contract: "
+                                     f"use the declared container {name!r} ({owner}) for {declaration['label']!r}.")
+            require_scope_choice(value, declaration)
             bindings = value.get("bindings", {})
             if not isinstance(bindings, dict) or any(not isinstance(key, str) or not isinstance(item, str)
                                                      for key, item in bindings.items()):
