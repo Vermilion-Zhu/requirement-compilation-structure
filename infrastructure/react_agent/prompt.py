@@ -14,8 +14,9 @@ inside that feedback element, whose explicit label keeps its accessible name sep
 Use ui_declarations.destination_role when first implementing a collection and reuse
 the same destination action across workflows and repairs. For each record in that
 collection, render one destination control in the declared scope. Keep other actions required by
-the source. When alternative roles are allowed, choose one. Give each record its own
-visible identity and apply sort order within the specified collection.
+the source. When alternative roles are allowed, choose one. In a named table with
+declared columns, expose each record's identity in its own cell and keep its controls
+in that row across workflows. Apply sort order within the specified collection.
 Match removal to the requested collection and preserve access through other required views.
 Connect each documented filter mode to its data field, and compare results using
 records that match one mode but not the other.

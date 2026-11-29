@@ -58,6 +58,10 @@ returning to an existing actor retains that session. Without actor, keep using t
 session. All actors share the case's application data and sign in through the visible UI.
 Other steps use target. A target is {role,name}, {text}, or {declaration:"UI-id"}.
 Targets can have within with another target. Role/name matching is exact.
+For a control inside one source-identified record, scope the action's within to that record.
+A named record uses {declaration:"UI-id",bindings:{...},record:true}; include its declared collection as within.
+For an identity in a declared table column, use {record:{column:"declared header",value:"case identity"},
+within:{declaration:"table-id"}} as the record scope. Use only the source's identity and allowed roles.
 Scope submit actions to the original named form or dialog. Check uniqueness within the
 scope required by the original clause.
 Prefer compiled UI declarations, which enforce declared ownership and default accessible names.
@@ -191,8 +195,14 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
     named_containers = {}
     link_collections = set()
     scoped_buttons = {}
+    declared_columns = {}
+    record_collections = set()
     for declaration in declarations.values():
         label = declared_name(declaration)
+        if declaration["role"] in {"region", "list", "table", "grid", "treegrid", "group", "feed"} and label:
+            record_collections.add((declaration["role"], label))
+        if declaration.get("columns") and not declaration.get("template"):
+            declared_columns[(declaration["role"], label)] = declaration["columns"]
         if declaration.get("destination_role") == "link" and not declaration.get("template"):
             link_collections.add((declaration["role"], label))
         if declaration["role"] == "button":
@@ -273,14 +283,19 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                              f"for the parent named in the source: {expected}.")
         return source
 
-    def target(value, variables, used, rid):
+    def target(value, variables, used, rid, *, scope_target=False):
         if not isinstance(value, dict):
             raise ValueError("A UI action needs a target")
-        if set(value) - {"role", "name", "text", "declaration", "within", "bindings"}:
+        fields = {"role", "name", "text", "declaration", "within", "bindings"}
+        if scope_target:
+            fields.add("record")
+        if set(value) - fields:
             raise ValueError("Unknown target options; use exact semantic selectors and within")
-        selectors = sum(key in value for key in ("role", "text", "declaration"))
+        record = value.get("record")
+        column_record = "record" in value and record is not True
+        selectors = sum(key in value for key in ("role", "text", "declaration")) + column_record
         if selectors != 1:
-            raise ValueError("A target needs exactly one role, text or declaration selector")
+            raise ValueError("A target needs exactly one role, text, declaration or record column selector")
         if "bindings" in value and "declaration" not in value:
             raise ValueError("Template bindings require a declaration target")
         role, label = value.get("role"), value.get("name")
@@ -322,10 +337,12 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                     declaration["requirement_id"] != rid and parent["role"] in {"region", "row", "listitem"}
                     and scope_key
                     and scope_key[0] == parent["role"] and bool(scope_key[1]))
-                if not same_owner and not reused_for_another_record:
+                inside_record = isinstance(scope, dict) and "record" in scope and (
+                    scope.get("declaration") == owner or bool(scope_owners(scope.get("within"), [parent])))
+                if not same_owner and not reused_for_another_record and not inside_record:
                     raise ValueError(f"Declared names and ownership come from the compiled contract: "
                                      f"use the declared container {name!r} ({owner}) for {declaration['label']!r}.")
-                if same_owner and "within" not in scope:
+                if same_owner and "within" not in scope and record is not True:
                     del value["within"]
             require_scope_choice(value, declaration)
             bindings = value.get("bindings", {})
@@ -363,7 +380,21 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
         for field in ("name", "text"):
             references.update(VARIABLE.findall(value.get(field, "")))
         if "within" in value:
-            references.update(target(value["within"], variables, used, rid))
+            references.update(target(value["within"], variables, used, rid, scope_target=True))
+        if record is True:
+            declaration = referenced_declaration(value)
+            if not declaration or declaration["role"] not in {"row", "listitem", "group", "region"}:
+                raise ValueError("A named record needs a declared record target")
+            if ("within" in value and scope_identity(value["within"]) not in record_collections
+                    or "within" not in value and declaration.get("container")):
+                raise ValueError("Use the named record's declared collection")
+        elif column_record:
+            if (not isinstance(record, dict) or record.keys() != {"column", "value"}
+                    or any(not isinstance(text, str) or not text.strip() for text in record.values())):
+                raise ValueError("A record target needs a column and a nonempty identity value")
+            if record["column"] not in declared_columns.get(scope_identity(value.get("within")), ()):
+                raise ValueError("A record action needs a source-declared table and column")
+            references.update(VARIABLE.findall(record["value"]))
         return references
 
     for case in cases:

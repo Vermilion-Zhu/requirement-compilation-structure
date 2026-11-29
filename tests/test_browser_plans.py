@@ -76,6 +76,130 @@ description: 'Click Save to show "Saved"(role=status) with "Undo"(role=button). 
         self.assertEqual([case["steps"][1]["target"]["role"] for case in cases], ["link", "link", "button"])
         self.assertEqual(cases[0]["steps"][2]["target"]["role"], "button")
 
+    def test_record_action_requires_a_source_declared_table_and_column(self):
+        (self.input / "requirements.yaml").write_text(yaml.safe_dump({"id": "R", "description": (
+            'Show "Shipments"(role=table). The "Shipments" table with columns "Tracking ID" and "Action" '
+            'allows editing a shipment. Show "Archive"(role=table).'
+        )}), encoding="utf-8")
+        raw, contracts = compile_requirements(self.input)
+        scope = {"within": {"declaration": "UI-1"}, "record": {"column": "Tracking ID", "value": "S-01"}}
+        control = {"role": "button", "name": "Edit", "within": scope}
+        plan = {"cases": [{"requirement_id": "R", "title": "Edit shipment", "source": "requirements.yaml#/description",
+            "steps": [{"op": "goto", "url": "/"}, {"op": "click", "target": control},
+                      {"op": "expect", "check": "visible", "target": {"text": "Editing S-01"}}]}]}
+        self.assertEqual(validate_plan(raw, contracts, plan)[0]["steps"][1]["target"], control)
+        for invalid in ({"within": {"declaration": "UI-2"}}, {"record": {"column": "Made up", "value": "S-01"}}):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "declared table and column"):
+                candidate = deepcopy(plan)
+                candidate["cases"][0]["steps"][1]["target"]["within"].update(invalid)
+                validate_plan(raw, contracts, candidate)
+
+    def named_record_plan(self):
+        description = (
+            'Within "Saved shipments"(role=region), "Delete"(role=button) removes the chosen shipment. '
+            'Saved shipments records may be rows, listitems, or groups named "Record <tracking ID>". '
+            'Each "Dispatch A"(role=listitem) has its own "Remove"(role=button). '
+            'Show "Archive"(role=region).'
+        )
+        (self.input / "requirements.yaml").write_text(yaml.safe_dump({"id": "R", "description": description}),
+                                                     encoding="utf-8")
+        raw, contracts = compile_requirements(self.input)
+        ui = {item["label"]: item for item in contracts["ui_declarations"]}
+        plan = self.plan()
+        case = plan["cases"][0]
+        case["variables"] = {"shipment": {"value": "S-01"}}
+        case["steps"] = [
+            {"op": "goto", "url": "/row"},
+            {"op": "click", "target": {"declaration": ui["Delete"]["id"], "within": {
+                "declaration": ui["Record {tracking ID}"]["id"], "bindings": {"tracking ID": "shipment"}, "record": True,
+                "within": {"declaration": ui["Saved shipments"]["id"]},
+            }}},
+            {"op": "expect", "check": "visible", "target": {"text": "Deleted S-01"}},
+        ]
+        return raw, contracts, plan, ui
+
+    def test_named_record_scope_inherits_only_source_roles_and_collection(self):
+        raw, contracts, plan, ui = self.named_record_plan()
+        record = ui["Record {tracking ID}"]
+        self.assertEqual(record["role"], "row")
+        self.assertEqual(record["role_alternatives"], ["listitem", "group"])
+        self.assertEqual(record["container"], ui["Saved shipments"]["id"])
+        self.assertEqual(validate_plan(raw, contracts, plan)[0]["steps"], plan["cases"][0]["steps"])
+        candidate = deepcopy(plan)
+        candidate["cases"][0]["steps"][1]["target"]["within"]["within"] = {"declaration": ui["Archive"]["id"]}
+        with self.assertRaisesRegex(ValueError, "Saved shipments"):
+            validate_plan(raw, contracts, candidate)
+        record_without_collection = deepcopy(plan["cases"][0]["steps"][1]["target"]["within"])
+        del record_without_collection["within"]
+        candidate["cases"][0]["steps"][1]["target"] = {"role": "button", "name": "Edit",
+                                                        "within": record_without_collection}
+        with self.assertRaisesRegex(ValueError, "declared collection"):
+            validate_plan(raw, contracts, candidate)
+
+    @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
+    def test_browser_actions_resolve_one_record_before_looking_for_the_control(self):
+        _, _, plan, ui = self.named_record_plan()
+        case = plan["cases"][0]
+        cases = []
+        for layout in ("row", "listitem", "group", "duplicate", "foreign_role", "dispatch"):
+            candidate = deepcopy(case)
+            candidate["title"] = layout
+            candidate["steps"][0]["url"] = "/" + layout
+            if layout == "dispatch":
+                candidate.pop("variables")
+                candidate["steps"][1]["target"] = {"declaration": ui["Remove"]["id"], "within": {
+                    "declaration": ui["Dispatch A"]["id"], "record": True,
+                }}
+                candidate["steps"][2]["target"] = {"text": "Removed Dispatch A"}
+                candidate["steps"].append({"op": "expect", "check": "visible",
+                                           "target": {"role": "listitem", "name": "Dispatch B"}})
+            cases.append(candidate)
+        plan["cases"] = cases
+        directory = self.root / "record-browser"
+        compile_plan(self.input, directory, plan)
+        suite = BrowserSuite(directory, Path(os.environ["REACT_PLAYWRIGHT_CLI"]),
+                             channel=os.environ.get("REACT_BROWSER_CHANNEL"), max_failures=0)
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                layout = self.path.removeprefix("/")
+                if layout == "dispatch":
+                    self.wfile.write(b'''<ul>
+<li aria-label="Dispatch B"><button onclick="this.parentElement.remove()">Remove</button></li>
+<li aria-label="Dispatch A"><button onclick="this.parentElement.remove(); document.querySelector('output').textContent='Removed Dispatch A'">Remove</button></li>
+</ul><output></output>''')
+                    return
+                role = {"duplicate": "row", "foreign_role": "list"}.get(layout, layout)
+                duplicate = '<div role="group" aria-label="Record S-01">Duplicate shipment</div>' if layout == "duplicate" else ""
+                self.wfile.write(f'''<section aria-label="Archive">
+<div role="group" aria-label="Record S-01"><button>Delete</button></div></section>
+<section aria-label="Saved shipments">
+<div role="{role}" aria-label="Record S-02"><button>Delete</button></div>
+<div role="{role}" aria-label="Record S-01"><button onclick="document.querySelector('output').textContent='Deleted S-01'">Delete</button></div>
+{duplicate}</section><output></output>'''.encode())
+
+            def log_message(self, *args):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                report = suite(f"http://127.0.0.1:{server.server_port}", self.root / "record-results", 120)
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+        self.assertEqual({case["title"]: case["status"] for case in report["cases"]}, {
+            "R / row": "PASSED", "R / listitem": "PASSED", "R / group": "PASSED", "R / dispatch": "PASSED",
+            "R / duplicate": "FAILED", "R / foreign_role": "FAILED",
+        }, report)
+        for case in report["cases"]:
+            if not case["passed"]:
+                self.assertIn("Expected one record", case["errors"][0]["message"])
+
     @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
     def test_compiled_image_alias_keeps_the_accessible_name_assertion(self):
         directory = self.root / "image-suite"

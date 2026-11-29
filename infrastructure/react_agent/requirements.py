@@ -16,6 +16,19 @@ EQUIVALENT_ROLE = re.compile(r"(?:\s+parent action)?\s*,?\s*(?:for which an equi
                              r"|or (?:its|the) allowed equivalent (link|button))\b", re.I)
 LINK_COLLECTION = re.compile(r"\s+with\s+(?:(?!(?:and|or|no|not|without)\b)[a-z-]+\s+){0,6}"
                              r"links(?=\s*(?:[.;]|$)|\s+(?:ranked|sorted|ordered)\b)", re.I)
+QUOTED_LABEL = r'["“`][^"”`\n]+["”`]'
+TABLE_COLUMNS = re.compile(
+    rf"(?P<table>{QUOTED_LABEL})\s*(?:\(role=table\)|table)\s+with columns\s+"
+    rf"(?P<columns>{QUOTED_LABEL}(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+){QUOTED_LABEL})*)",
+    re.I,
+)
+RECORD_ROLE = r"(?:rows?|listitems?|groups?|regions?)"
+NAMED_RECORDS = re.compile(
+    rf'(?:^|(?<=[.!?\n]))\s*(?P<collection>[\w -]+?)\s+records?\s+may be\s+'
+    rf'(?P<roles>{RECORD_ROLE}(?:(?:\s*,\s*(?:or\s+)?|\s+or\s+){RECORD_ROLE})*)\s+'
+    rf'named\s+(?P<name>{QUOTED_LABEL})',
+    re.I,
+)
 CONTAINER_ROLES = {"status", "alert", "dialog", "form", "navigation", "menu", "region", "group", "list", "listitem", "row"}
 NAVIGATION_ACTIONS = {"button", "link", "tab", "menuitem", "menuitemcheckbox", "menuitemradio"}
 UNANNOTATED_MENU_ITEM = r'(?:[A-Z][\w /&-]*|["“`][^"”`\n]+["”`])'
@@ -51,6 +64,8 @@ def ui_declarations(contracts: list[dict]) -> list[dict]:
     identities = {}
     edges = {}
     view_edges = {}
+    table_columns = {}
+    named_records = []
 
     def strings(value, pointer):
         if isinstance(value, str):
@@ -69,6 +84,11 @@ def ui_declarations(contracts: list[dict]) -> list[dict]:
                 continue
             escaped = str(key).replace("~", "~0").replace("/", "~1")
             for text, pointer in strings(value, contract["source"] + "/" + escaped):
+                for match in TABLE_COLUMNS.finditer(text):
+                    columns = tuple(label[1:-1] for label in re.findall(QUOTED_LABEL, match["columns"]))
+                    table_columns.setdefault(match["table"][1:-1], {}).setdefault(columns, pointer)
+                for match in NAMED_RECORDS.finditer(text):
+                    named_records.append((contract["id"], pointer, match))
                 previous = None
                 group = None
                 navigation = None
@@ -138,8 +158,34 @@ def ui_declarations(contracts: list[dict]) -> list[dict]:
                         else:
                             group = None
                     previous = (match, declaration)
+    for rid, pointer, match in named_records:
+        owners = [identities[key] for role in ("region", "list")
+                  if (key := (rid, role, match["collection"])) in identities]
+        if len(owners) != 1:
+            continue
+        roles = list(dict.fromkeys(role.lower().removesuffix("s")
+                                  for role in re.findall(RECORD_ROLE, match["roles"], re.I)))
+        label = re.sub(r"<([A-Za-z][\w .-]*)>", r"{\1}", match["name"][1:-1])
+        if not re.search(r"\{[^{}]+\}", label):
+            continue
+        identity = (rid, roles[0], label)
+        if identity in identities:
+            continue
+        evidence = match.group(0).strip()
+        record = {"id": f"UI-{len(declarations)+1}", "requirement_id": rid, "source": pointer, "evidence": evidence,
+                  "role": roles[0], "label": label, "template": True}
+        if len(roles) > 1:
+            record.update(role_alternatives=roles[1:], role_alternative_source=pointer,
+                          role_alternative_evidence=evidence)
+        declarations.append(record)
+        identities[identity] = record
+        edges[record["id"]] = {owners[0]["id"]: {"container_source": pointer, "container_evidence": evidence}}
     parents = {child: next(iter(candidates)) for child, candidates in edges.items() if len(candidates) == 1}
     for declaration in declarations:
+        columns = table_columns.get(declaration["label"], {})
+        if declaration["role"] == "table" and len(columns) == 1:
+            labels, source = next(iter(columns.items()))
+            declaration.update(columns=list(labels), columns_source=source)
         child = declaration["id"]
         views = view_edges.get(child, {})
         if len(views) == 1:

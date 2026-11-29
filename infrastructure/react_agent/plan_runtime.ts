@@ -2,7 +2,7 @@ import { expect, test, type BrowserContext, type Frame, type Locator, type Page 
 import { randomUUID } from "node:crypto";
 
 type Target = { role?: string; name?: string; text?: string; declaration?: string; within?: Target;
-  bindings?: Record<string, string> };
+  bindings?: Record<string, string>; record?: true | { column: string; value: string } };
 type Step = { op: string; target?: Target; value?: string | number | string[]; key?: string; url?: string; actor?: string;
   check?: string; items?: Target | Target[];
   scope_source?: string;
@@ -31,17 +31,20 @@ function declaredName(value: string, variables: Record<string, string>, bindings
   });
 }
 
-function locate(scope: Page | Locator, target: Target, variables: Record<string, string>,
-  declarations: Record<string, Declaration>, collection?: Target): Locator {
+async function locate(scope: Page | Locator, target: Target, variables: Record<string, string>,
+  declarations: Record<string, Declaration>, collection?: Target): Promise<Locator> {
   const declaration = target.declaration ? declarations[target.declaration] : undefined;
-  let parent = scope;
-  if (target.within) parent = locate(scope, target.within, variables, declarations, collection);
-  else if (declaration?.container && declaration.container !== collection?.declaration) {
+  const explicitParent = target.within ? await locate(scope, target.within, variables, declarations, collection) : undefined;
+  if (typeof target.record === "object" && explicitParent) {
+    return locateRecord(explicitParent, target.record.column, interpolate(target.record.value, variables));
+  }
+  let parent = explicitParent ?? scope;
+  if (!explicitParent && declaration?.container && declaration.container !== collection?.declaration) {
     const owner = declarations[declaration.container];
     const ownerName = owner.resolved_accessible_name ?? owner.default_accessible_name ?? owner.label;
     if (!collection?.name || owner.role !== collection.role
         || declaredName(ownerName, variables, target.bindings) !== interpolate(collection.name, variables)) {
-      parent = locate(scope, { declaration: declaration.container, bindings: target.bindings },
+      parent = await locate(scope, { declaration: declaration.container, bindings: target.bindings },
         variables, declarations, collection);
     }
   }
@@ -53,20 +56,27 @@ function locate(scope: Page | Locator, target: Target, variables: Record<string,
         variables, target.bindings) : undefined;
   const byRole = (candidate: string) =>
     parent.getByRole(candidate as Parameters<Page["getByRole"]>[0], { name, exact: true });
-  return (declaration?.role_alternatives ?? []).reduce((current, alternate) => current.or(byRole(alternate)), byRole(role));
+  const result = (declaration?.role_alternatives ?? []).reduce((current, alternate) => current.or(byRole(alternate)), byRole(role));
+  if (target.record === true) {
+    if (explicitParent) await expect(explicitParent, "Expected one collection for the record").toHaveCount(1);
+    await expect(result, `Expected one record named ${name}`).toHaveCount(1);
+  }
+  return result;
 }
 
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^{}$()|[\]\\]/g, "\\$&");
 }
 
-async function readRecordColumn(scope: Locator, column: string): Promise<{ cells: string[]; issue?: string }> {
+async function readRecordColumn(scope: Locator, column: string, checkLayout = false): Promise<{
+  cells: string[]; issue?: string; columnIndex?: number; unsupportedLayout?: boolean;
+}> {
   const named = scope.getByRole("columnheader", { name: column, exact: true });
   // A native thead can convey column headers without explicit scope or role.
   const title = new RegExp("^\\s*" + column.trim().split(/\s+/).map(escapeRegExp).join("\\s+") + "\\s*$");
   const nativeHeaders = scope.locator('thead th:not([role]):not([scope="row"]):not([scope="rowgroup"])')
     .filter({ hasText: title, visible: true });
-  return named.or(nativeHeaders).evaluateAll(matches => {
+  return named.or(nativeHeaders).evaluateAll((matches, checkLayout) => {
     const headers = matches.filter(header => !header.closest('[aria-hidden="true"]'));
     const rowSelector = 'tr,[role="row"]';
     const cellSelector = 'td,th,[role="cell"],[role="gridcell"],[role="rowheader"],[role="columnheader"]';
@@ -94,11 +104,33 @@ async function readRecordColumn(scope: Locator, column: string): Promise<{ cells
     const rows = [...table.querySelectorAll(rowSelector)].filter(row =>
       row !== headerRow && row.closest(tableSelector) === table && !row.closest("thead,[aria-hidden=true]")
       && row.getClientRects().length && getComputedStyle(row).visibility === "visible");
-    return { cells: rows.map(row => {
+    const rowSet = new Set<Element | null>(rows);
+    const unsupportedLayout = checkLayout && (rows.some(row => rowSet.has(row.parentElement?.closest(rowSelector) ?? null))
+      || [headerRow, ...rows].some(row => cells(row).some((cell, index) => row.children[index] !== cell ||
+        ["colspan", "rowspan", "aria-colspan", "aria-rowspan"].some(name => Number(cell.getAttribute(name)) > 1))));
+    return { columnIndex: index, unsupportedLayout, cells: rows.map(row => {
       const cell = cells(row)[index];
       return cell ? visibleText(cell).replace(/\s+/g, " ").trim() : "";
     }) };
-  });
+  }, checkLayout);
+}
+
+async function locateRecord(table: Locator, column: string, identity: string): Promise<Locator> {
+  const value = identity.replace(/\s+/g, " ").trim();
+  if (!value) throw new Error("Record identity must be nonempty");
+  let columnIndex = 0;
+  await expect.poll(async () => {
+    const count = await table.count();
+    if (count !== 1) return { matches: 0, issue: `Named table matches: ${count}` };
+    const state = await readRecordColumn(table, column, true);
+    columnIndex = state.columnIndex ?? 0;
+    const issue = state.issue ?? (state.unsupportedLayout ? "Nested rows or merged columns" : "");
+    return { matches: state.cells.filter(cell => cell === value).length, issue };
+  }, { message: `Locate one record by ${column} = ${value}` }).toEqual({ matches: 1, issue: "" });
+  const pattern = new RegExp("^\\s*" + value.split(" ").map(escapeRegExp).join("\\s+") + "\\s*$");
+  const cell = table.page().locator(`:scope > :nth-child(${columnIndex + 1}):is(td,th,[role="cell"],[role="gridcell"],[role="rowheader"])`)
+    .filter({ hasText: pattern, visible: true });
+  return table.locator('tr,[role="row"]').filter({ has: cell, visible: true });
 }
 
 async function checkRecordKeys(scope: Locator, column: string, expected: string[], ordered: boolean): Promise<void> {
@@ -197,12 +229,12 @@ async function executeStep(page: Page, step: Step, variables: Record<string, str
     return;
   }
   const target = step.target!;
-  const locator = locate(page, target, variables, declarations);
+  const locator = await locate(page, target, variables, declarations);
   const value = typeof step.value === "string" ? interpolate(step.value, variables) : step.value;
   switch (step.op) {
     case "click":
       if (step.unique_destination) {
-        const sameNameButton = locate(page, { ...target, role: "button" }, variables, declarations);
+        const sameNameButton = await locate(page, { ...target, role: "button" }, variables, declarations);
         await expect(locator.or(sameNameButton)).toHaveCount(1);
       }
       await locator.click();
@@ -250,10 +282,10 @@ async function executeStep(page: Page, step: Step, variables: Record<string, str
         case "relative_order":
         case "numeric_order": {
           await expect(locator).toHaveCount(1);
-          const itemLocator = (item: Target) => locate(locator, item, variables, declarations, target)
+          const itemLocator = async (item: Target) => (await locate(locator, item, variables, declarations, target))
             .filter({ visible: true });
-          if (step.check === "relative_order") await checkRelativeOrder((step.items as Target[]).map(itemLocator));
-          else await checkNumericOrder(itemLocator(step.items as Target), step.comparison === "nondecreasing");
+          if (step.check === "relative_order") await checkRelativeOrder(await Promise.all((step.items as Target[]).map(itemLocator)));
+          else await checkNumericOrder(await itemLocator(step.items as Target), step.comparison === "nondecreasing");
           break;
         }
         case "attribute": await expect(locator).toHaveAttribute(interpolate(step.key!, variables), value as string); break;
