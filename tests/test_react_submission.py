@@ -6,6 +6,8 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
+from openai import APITimeoutError
+
 import main
 from infrastructure.react_agent.submission import compile_application, partition_contracts
 from infrastructure.react_agent.requirements import compile_requirements
@@ -148,6 +150,33 @@ class ReactSubmissionTests(unittest.TestCase):
         self.assertTrue(report["test_generation"]["attempts"][-1]["recovery"])
         self.assertEqual(report["uncovered_scenarios"], [])
         self.assertTrue(report["behavior_verified"])
+
+    def test_optional_recovery_timeout_does_not_skip_later_batches(self):
+        first, missing = self.write_two_scenarios()
+        path = self.input / "requirements.yaml"
+        requirement = json.loads(path.read_text(encoding="utf-8"))
+        requirement["scenarios"].append({"name": "Later batch", "steps": [{"When": "Open", "Then": "Hello"}]})
+        path.write_text(json.dumps(requirement), encoding="utf-8")
+        later = {**first, "title": "Later batch", "source": "requirements.yaml#/scenarios/2"}
+        self.tests.generate.side_effect = [
+            ({"cases": [first]}, {}), ({"cases": []}, {}),
+            APITimeoutError(request=Mock()), ({"cases": [later]}, {}),
+        ]
+        _, contracts = compile_requirements(self.input)
+        sources = contracts["scenario_sources"]
+        batches = [{**contracts, "scenario_sources": {case["source"]: sources[case["source"]] for case in cases}}
+                   for cases in ((first, missing), (later,))]
+        with (patch("infrastructure.react_agent.submission.partition_contracts", return_value=batches),
+              patch("infrastructure.react_agent.submission.BrowserSuite.collect", return_value={"passed": True})):
+            report = self.compile(checker=lambda *_: {"passed": True, "acceptance": {
+                "passed": True, "requirements": {"R": {"status": "PASSED"}}}})
+        self.assertEqual(self.tests.generate.call_count, 4)
+        self.assertEqual(report["uncovered_scenarios"], [missing["source"]])
+        attempts = report["test_generation"]["attempts"]
+        self.assertTrue(attempts[2]["recovery"])
+        self.assertIn("transport_error", attempts[2])
+        self.assertNotIn("stop_reason", report["test_generation"])
+        self.assertFalse(report["behavior_verified"])
 
     def test_invalid_operation_leaves_partial_suite_without_claiming_full_verification(self):
         first, second = self.write_two_scenarios()

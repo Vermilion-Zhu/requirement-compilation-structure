@@ -135,7 +135,9 @@ def compile_application(requirements: Path, output: Path, *, playwright_cli: Pat
                         proposal, usage = test_model.generate(messages, remaining, instructions=PLAN_INSTRUCTIONS)
                 except APIError as error:
                     record["transport_error"] = str(error)
-                    report["test_generation"]["stop_reason"] = "MODEL_TRANSPORT_ERROR"
+                    record["missing_scenarios"] = list(missing)
+                    if not record.get("recovery"):
+                        report["test_generation"]["stop_reason"] = "MODEL_TRANSPORT_ERROR"
                     break
                 except ValueError as error:
                     errors = [str(error)]
