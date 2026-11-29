@@ -92,6 +92,75 @@ description: 'Click Save to show "Saved"(role=status) with "Undo"(role=button). 
         return {"op": "expect", "check": "record_keys", "target": {"role": "region", "name": "Results"},
                 "key": "Reference", "comparison": "ordered", "value": ["Item A", "Item B"]}
 
+    def test_checked_attribute_is_compiled_as_state_for_checkbox_and_radio(self):
+        (self.input / "requirements.yaml").write_text(
+            'id: R\ndescription: Show "Round trip"(role=radio) and "Nonstop"(role=checkbox).\n', encoding="utf-8")
+        raw, contracts = compile_requirements(self.input)
+        plan = self.plan()
+        steps = plan["cases"][0]["steps"]
+        steps[:] = [steps[0], *[
+            {"op": "expect", "check": "attribute", "key": "checked", "value": value, "target": target}
+            for target, value in (({"declaration": "UI-1"}, "true"),
+                                  ({"role": "checkbox", "name": "Nonstop"}, "false"),
+                                  ({"role": "button", "name": "Pressed"}, "true"))]]
+        [case] = validate_plan(raw, contracts, plan)
+        self.assertEqual([(s["check"], s["value"], s.get("key")) for s in case["steps"][1:]], [
+            ("checked", True, None), ("checked", False, None), ("attribute", "true", "checked"),
+        ])
+
+    @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
+    def test_browser_reads_native_and_aria_selection_state(self):
+        def assertion(role, name, expected):
+            return {"op": "expect", "check": "attribute", "key": "checked", "value": expected,
+                    "target": {"role": role, "name": name}}
+
+        directory = self.root / "checked-browser"
+        cases = {
+            "Native and ARIA controls": [assertion("radio", "Round trip", "true"),
+                                        assertion("checkbox", "Nonstop", "false"),
+                                        assertion("checkbox", "Saved filter", "true")],
+            "Unchecked control": [assertion("checkbox", "Nonstop", "true")],
+        }
+        compile_plan(self.input, directory, {"cases": [
+            {"requirement_id": "R", "source": "requirements.yaml#/description", "title": title,
+             "steps": [{"op": "goto", "url": "/"}, *steps]}
+            for title, steps in cases.items()]})
+        suite = BrowserSuite(directory, Path(os.environ["REACT_PLAYWRIGHT_CLI"]),
+                             channel=os.environ.get("REACT_BROWSER_CHANNEL"), max_failures=0)
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b'<label><input type="radio" checked>Round trip</label>'
+                                 b'<label><input type="checkbox">Nonstop</label>'
+                                 b'<div role="checkbox" aria-checked="true">Saved filter</div>')
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                result = suite(f"http://127.0.0.1:{server.server_port}", self.root / "checked-results", 120)
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+        self.assertEqual({case["title"]: case["status"] for case in result["cases"]},
+                         {"R / Native and ARIA controls": "PASSED", "R / Unchecked control": "FAILED"})
+
+    def test_relative_order_accepts_a_named_navigation(self):
+        plan = self.plan()
+        case = plan["cases"][0]
+        case["steps"] = [case["steps"][0], {
+            "op": "expect", "check": "relative_order", "target": {"role": "navigation", "name": "Navigation"},
+            "items": [{"text": "Home"}, {"text": "Account"}],
+        }]
+        [compiled] = validate_plan(self.raw, self.contracts, plan)
+        self.assertEqual(compiled["steps"][-1], case["steps"][-1])
+
     def test_status_value_assertions_read_rendered_text_without_changing_form_values(self):
         (self.input / "requirements.yaml").write_text(
             'id: R\ndescription: Show "Total"(role=status) and "Amount"(role=textbox).\n', encoding="utf-8")

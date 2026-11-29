@@ -107,15 +107,28 @@ def compile_application(requirements: Path, output: Path, *, playwright_cli: Pat
             "model": {key: getattr(test_model, key, None) for key in ("name", "reasoning")}}
         plan = {"cases": [], "name_resolutions": {}}
         covered = set()
+        recovered_once = False
         for index, batch in enumerate(batches, 1):
             missing = batch["scenario_sources"]
             messages = [{"role": "user", "content": json.dumps(batch, ensure_ascii=False)}]
-            for attempt in range(1, 3):
+            for attempt in range(1, 4):
                 remaining = test_deadline-monotonic()
                 if remaining <= 0:
                     report["test_generation"]["stop_reason"] = "IMPLEMENTATION_TIME_RESERVED"
                     break
                 record = {"batch": index, "attempt": attempt}
+                if attempt == 3:
+                    if recovered_once or not covered or len(missing) > 3:
+                        break
+                    recovered_once = True
+                    record["recovery"] = True
+                    remaining = min(remaining, 75)
+                    messages = [messages[0], {"role": "user", "content": json.dumps({
+                        "missing_scenarios": list(missing),
+                        "validation_error": errors,
+                        "instruction": "Compile only these remaining scenarios from their source. Rebuild the invalid "
+                                       "steps with supported operations and scoped targets. Keep each original outcome.",
+                    }, ensure_ascii=False)}]
                 report["test_generation"]["attempts"].append(record)
                 try:
                     with model_display(f"Test batch {index}/{len(batches)} attempt {attempt}", detailed=model_log):

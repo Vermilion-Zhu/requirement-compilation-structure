@@ -15,6 +15,8 @@ Use one actionable control within the original scope when roles are explicitly
 interchangeable. Give each record its own visible identity and controls. Apply sort
 requirements to the visible record or amount order within the specified collection.
 Match removal to the requested collection and preserve access through other required views.
+Connect each documented filter mode to its data field, and compare results using
+records that match one mode but not the other.
 Associate form labels with controls using explicit htmlFor/id pairs, keeping field
 names independent of their current values. Preserve stored multiline text and render
 it as one readable body with its line breaks, for example with white-space: pre-wrap.

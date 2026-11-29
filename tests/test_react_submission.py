@@ -133,10 +133,27 @@ class ReactSubmissionTests(unittest.TestCase):
         self.assertEqual([case["scenario_id"] for case in manifest["cases"]], [first["source"], second["source"]])
         self.assertTrue(report["behavior_verified"])
 
+    def test_final_recovery_is_scoped_to_a_small_uncovered_remainder(self):
+        first, second = self.write_two_scenarios()
+        malformed = {**second, "steps": [second["steps"][0], {"op": "expect", "check": "visible"}]}
+        self.tests.generate.side_effect = [({"cases": [first, malformed]}, {}), ({"cases": [malformed]}, {}),
+                                           ({"cases": [second]}, {})]
+        with patch("infrastructure.react_agent.submission.BrowserSuite.collect", return_value={"passed": True}):
+            report = self.compile(checker=lambda *_: {"passed": True, "acceptance": {
+                "passed": True, "requirements": {"R": {"status": "PASSED"}}}})
+        self.assertEqual(self.tests.generate.call_count, 3)
+        recovery = self.tests.generate.call_args
+        self.assertLessEqual(recovery.args[1], 75)
+        self.assertEqual(json.loads(recovery.args[0][-1]["content"])["missing_scenarios"], [second["source"]])
+        self.assertTrue(report["test_generation"]["attempts"][-1]["recovery"])
+        self.assertEqual(report["uncovered_scenarios"], [])
+        self.assertTrue(report["behavior_verified"])
+
     def test_invalid_operation_leaves_partial_suite_without_claiming_full_verification(self):
         first, second = self.write_two_scenarios()
         second["steps"] = [second["steps"][0], {"op": "doubleClick"}]
-        self.tests.generate.side_effect = [({"cases": [first, second]}, {}), ({"cases": [second]}, {})]
+        self.tests.generate.side_effect = [({"cases": [first, second]}, {}), ({"cases": [second]}, {}),
+                                           ({"cases": [second]}, {})]
         with patch("infrastructure.react_agent.submission.BrowserSuite.collect",
                    return_value={"passed": True}):
             report = self.compile(checker=lambda *_: {"passed": True, "acceptance": {

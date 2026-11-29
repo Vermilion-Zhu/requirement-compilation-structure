@@ -14,7 +14,8 @@ from infrastructure.utils.files import save_json, save_text
 
 ACTIONS = {"click", "hover", "fill", "press", "select_option", "check", "uncheck", "expect", "goto", "reload"}
 ASSERTIONS = {"visible", "hidden", "count", "text", "contains_text", "not_contains_text", "value", "attribute",
-              "accessible_name", "record_keys", "relative_order", "numeric_order"}
+              "accessible_name", "checked", "record_keys", "relative_order", "numeric_order"}
+CHECKABLE_ROLES = {"checkbox", "radio", "switch", "menuitemcheckbox", "menuitemradio"}
 VARIABLE = re.compile(r"\$\{([\w.]+)\}")
 DECLARATION_SLOT = re.compile(r"\{([^{}]+)\}")
 EXCLUSION_CLAUSES = tuple(re.compile(expression, re.I | re.M) for expression in (
@@ -40,6 +41,7 @@ text, while ordinary unique titles receive a bracketed suffix. Preserve field fo
 length limits and negative test data. Fixed seed credentials must remain literal.
 Keep actions grounded in original Given/When/Then outcomes. Cover identity, rejection
 and reload when required. Keep reload and actions that open a form in the source order.
+For source-defined filter modes with distinguishable data, verify their different returned records.
 When the source opens a record, reloads, then opens its editor, verify the editor fields
 after that sequence.
 Apply website_defaults to properties the original source leaves unspecified, including action roles.
@@ -82,7 +84,7 @@ Actions are click, hover, fill (value), press (value), select_option (value), ch
 A click uses its target only. Put its actual label in target, never in a value field.
 For a record from the given initial state, use its fixed name. A unique name must
 refer to a record already created earlier in that case.
-Assertions use op=expect, check=visible|hidden|count|text|contains_text|not_contains_text|value|attribute|accessible_name|record_keys.
+Assertions use op=expect, check=visible|hidden|count|text|contains_text|not_contains_text|value|attribute|accessible_name|checked|record_keys.
 For a table whose original source specifies independently readable record identities
 and the expected complete result set, use record_keys. Select the table itself
 with target={"role":"table"}, or use the named region containing the table. A title
@@ -95,6 +97,7 @@ Text/value/name assertions use value. Use text for rendered status outputs and v
 for form fields. Count uses a nonnegative integer value.
 For authored multiline content, keep the full value with line breaks in one text or contains_text check.
 Attribute assertions additionally use key, such as aria-pressed, with a string value.
+Use checked with a boolean value for checkbox and radio selection.
 When a case fills a create/edit text field or checks its persisted value, also emit one
 expect/attribute check with key="placeholder" for its empty-field hint. Use explicit hint text
 verbatim. For a descriptive textbox name such as "Report title" or "Describe the issue",
@@ -107,8 +110,8 @@ contains_text. A region's accessible name identifies it; numeric status counters
 other dynamic content need assertions derived from their original expected values.
 An exact text target's own text cannot contain an unrelated identity. Check the title
 and the independent identity separately or check the original containing region.
-For relative order of named records, use check="relative_order", target set to their
-containing region or list, and items set to the distinct semantic targets in expected
+For relative order of named items, use check="relative_order", target set to their
+containing region, list, or navigation, and items set to the distinct semantic targets in expected
 order. Do not concatenate record texts. For numeric sorting use check="numeric_order"
 with the result scope as target, the individual amount selector as items, and
 comparison="nondecreasing" or "nonincreasing". Equal values may appear in either order.
@@ -450,12 +453,16 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                 check = step.get("check")
                 if not isinstance(check, str) or check not in ASSERTIONS:
                     raise ValueError("Unknown browser assertion")
-                if check == "value":
-                    selector = step["target"]
-                    declaration = referenced_declaration(selector)
-                    role = declaration["role"] if declaration else selector.get("role")
-                    if role == "status":
-                        step["check"] = check = "text"
+                selector = step["target"]
+                declaration = referenced_declaration(selector)
+                role = declaration["role"] if declaration else selector.get("role")
+                if check == "value" and role == "status":
+                    step["check"] = check = "text"
+                if (check == "attribute" and step.get("key") == "checked" and role in CHECKABLE_ROLES
+                        and step.get("value") in ("true", "false")):
+                    step["check"] = check = "checked"
+                    step["value"] = step["value"] == "true"
+                    del step["key"]
                 value = step.get("value")
                 if check == "count" and (type(value) is not int or value < 0):
                     raise ValueError("Count assertions need nonnegative integers")
@@ -478,7 +485,8 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                     scope = step["target"]
                     scope_declaration = declarations.get(scope.get("declaration"))
                     scope_role = scope_declaration["role"] if scope_declaration else scope.get("role")
-                    if scope_role not in {"region", "list", "group", "feed", "table", "grid", "treegrid"}:
+                    valid_scope = scope_role in {"region", "list", "group", "feed", "table", "grid", "treegrid"}
+                    if not valid_scope and (check != "relative_order" or scope_role != "navigation"):
                         raise ValueError("Order checks need a semantic collection scope")
                     if "value" in step or "key" in step:
                         raise ValueError("Order checks use item targets, without a separate key or value")
@@ -494,6 +502,9 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                         target(item, variables, used, case["requirement_id"])
                     if len({json.dumps(item, sort_keys=True) for item in items}) != len(items):
                         raise ValueError("Relative order needs distinct record targets")
+                elif check == "checked":
+                    if role not in CHECKABLE_ROLES or type(value) is not bool or "key" in step:
+                        raise ValueError("Checked assertions need a checkable role and a boolean value")
                 elif check not in {"visible", "hidden", "count"} and not isinstance(value, str):
                     raise ValueError("This assertion needs a string value")
                 if check == "contains_text" and (exact := step["target"].get("text")):

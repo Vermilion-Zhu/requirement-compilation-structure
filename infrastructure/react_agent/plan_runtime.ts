@@ -234,6 +234,7 @@ async function executeStep(page: Page, step: Step, variables: Record<string, str
           await expect(locator).not.toContainText(value as string);
           break;
         case "value": await expect(locator).toHaveValue(value as string); break;
+        case "checked": await expect(locator).toBeChecked({ checked: value as boolean }); break;
         case "record_keys": {
           const keys = (step.value as string[]).map(key => interpolate(key, variables).replace(/\s+/g, " ").trim());
           await checkRecordKeys(locator, interpolate(step.key!, variables), keys, step.comparison === "ordered");
