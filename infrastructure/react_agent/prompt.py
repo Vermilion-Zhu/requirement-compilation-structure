@@ -11,9 +11,11 @@ Apply website_defaults where the original contract is unspecified. Test feedback
 roles and accessible names separately from their visible text and child actions.
 Honor ui_declarations.container ownership. An action declared inside feedback belongs
 inside that feedback element, whose explicit label keeps its accessible name separate.
-Use one actionable control within the original scope when roles are explicitly
-interchangeable. Give each record its own visible identity and controls. Apply sort
-requirements to the visible record or amount order within the specified collection.
+Use ui_declarations.destination_role when first implementing a collection and reuse
+the same destination action across workflows and repairs. For each record in that
+collection, render one destination control in the declared scope. Keep other actions required by
+the source. When alternative roles are allowed, choose one. Give each record its own
+visible identity and apply sort order within the specified collection.
 Match removal to the requested collection and preserve access through other required views.
 Connect each documented filter mode to its data field, and compare results using
 records that match one mode but not the other.

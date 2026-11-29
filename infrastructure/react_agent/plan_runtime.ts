@@ -6,6 +6,7 @@ type Target = { role?: string; name?: string; text?: string; declaration?: strin
 type Step = { op: string; target?: Target; value?: string | number | string[]; key?: string; url?: string; actor?: string;
   check?: string; items?: Target | Target[];
   scope_source?: string;
+  unique_destination?: boolean;
   comparison?: "members" | "ordered" | "nondecreasing" | "nonincreasing" };
 type Declaration = { id: string; role: string; label: string; container?: string;
   default_accessible_name?: string; resolved_accessible_name?: string; role_alternatives?: string[] };
@@ -199,7 +200,13 @@ async function executeStep(page: Page, step: Step, variables: Record<string, str
   const locator = locate(page, target, variables, declarations);
   const value = typeof step.value === "string" ? interpolate(step.value, variables) : step.value;
   switch (step.op) {
-    case "click": await locator.click(); break;
+    case "click":
+      if (step.unique_destination) {
+        const sameNameButton = locate(page, { ...target, role: "button" }, variables, declarations);
+        await expect(locator.or(sameNameButton)).toHaveCount(1);
+      }
+      await locator.click();
+      break;
     case "hover": await locator.hover(); break;
     case "fill": await locator.fill(value as string); break;
     case "press": await locator.press(value as string); break;

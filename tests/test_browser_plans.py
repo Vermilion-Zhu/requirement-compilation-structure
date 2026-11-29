@@ -55,6 +55,27 @@ description: 'Click Save to show "Saved"(role=status) with "Undo"(role=button). 
         self.assertEqual(contracts["ui_declarations"][0]["role"], "image")
         self.assertEqual(plan["cases"][0]["steps"][1]["target"]["role"], "image")
 
+    def test_destination_clicks_in_source_declared_link_collections_keep_one_role(self):
+        (self.input / "requirements.yaml").write_text(yaml.safe_dump({"id": "R", "description": (
+            'Open "Report results"(role=region) with relevant report links ranked by date. '
+            'Within "Report results"(role=region), "Clear"(role=button) resets the query. '
+            'Use "Pinned reports"(role=region) to manage a pin with the same report name.'
+        )}), encoding="utf-8")
+        raw, contracts = compile_requirements(self.input)
+        plan = {"cases": [{"requirement_id": "R", "title": "Open report", "source": "requirements.yaml#/description",
+            "steps": [{"op": "goto", "url": "/"},
+                      {"op": "click", "target": {"role": "button", "name": "Weekly report", "within": scope}},
+                      {"op": "expect", "check": "visible", "target": {"text": "Weekly report"}}]}
+            for scope in ({"role": "region", "name": "Report results"}, {"declaration": "UI-1"},
+                          {"role": "region", "name": "Pinned reports"})]}
+        for index, case in enumerate(plan["cases"]):
+            case["title"] += f" {index}"
+        plan["cases"][0]["steps"].insert(2, {"op": "click", "target": {
+            "role": "button", "name": "Clear", "within": {"role": "region", "name": "Report results"}}})
+        cases = validate_plan(raw, contracts, plan)
+        self.assertEqual([case["steps"][1]["target"]["role"] for case in cases], ["link", "link", "button"])
+        self.assertEqual(cases[0]["steps"][2]["target"]["role"], "button")
+
     @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
     def test_compiled_image_alias_keeps_the_accessible_name_assertion(self):
         directory = self.root / "image-suite"

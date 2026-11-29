@@ -14,6 +14,8 @@ from infrastructure.stages.requirements.tree import RequirementTree
 DECLARED_ROLE = re.compile(r'["“`]([^"”`\n]+)["”`]\s*(?:\(\s*role\s*=\s*([\w-]+)\s*\)|(region)\b)', re.I)
 EQUIVALENT_ROLE = re.compile(r"(?:\s+parent action)?\s*,?\s*(?:for which an equivalent (link|button) is also permitted"
                              r"|or (?:its|the) allowed equivalent (link|button))\b", re.I)
+LINK_COLLECTION = re.compile(r"\s+with\s+(?:(?!(?:and|or|no|not|without)\b)[a-z-]+\s+){0,6}"
+                             r"links(?=\s*(?:[.;]|$)|\s+(?:ranked|sorted|ordered)\b)", re.I)
 CONTAINER_ROLES = {"status", "alert", "dialog", "form", "navigation", "menu", "region", "group", "list", "listitem", "row"}
 NAVIGATION_ACTIONS = {"button", "link", "tab", "menuitem", "menuitemcheckbox", "menuitemradio"}
 UNANNOTATED_MENU_ITEM = r'(?:[A-Z][\w /&-]*|["“`][^"”`\n]+["”`])'
@@ -86,6 +88,8 @@ def ui_declarations(contracts: list[dict]) -> list[dict]:
                             declaration["default_source"] = "website_defaults.feedback_names"
                         declarations.append(declaration)
                         identities[identity] = declaration
+                    if role in {"region", "list"} and LINK_COLLECTION.match(text, match.end()):
+                        declaration["destination_role"] = "link"
                     if role in {"button", "link"} and (equivalent := EQUIVALENT_ROLE.match(text, match.end())):
                         alternative = (equivalent.group(1) or equivalent.group(2)).lower()
                         if alternative != role:

@@ -189,8 +189,17 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
     seen = set()
     literals = {}
     named_containers = {}
+    link_collections = set()
+    scoped_buttons = {}
     for declaration in declarations.values():
         label = declared_name(declaration)
+        if declaration.get("destination_role") == "link" and not declaration.get("template"):
+            link_collections.add((declaration["role"], label))
+        if declaration["role"] == "button":
+            for owner_id in [declaration.get("container"), *(option["container"] for option in declaration.get("container_options", []))]:
+                if owner_id:
+                    owner = declarations[owner_id]
+                    scoped_buttons.setdefault((owner["role"], declared_name(owner)), []).append(declaration)
         if not DECLARATION_SLOT.search(label):
             if declaration["role"] in CONTAINER_ROLES and not declaration.get("template"):
                 named_containers.setdefault(declaration["label"].casefold(), set()).add((declaration["role"], label))
@@ -435,8 +444,19 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                     raise ValueError(f"{scenario_id}, step {index}: actor must be a static session name")
                 supplied_variables.update(VARIABLE.findall(url))
             elif step["op"] != "reload":
-                references = target(step.get("target"), variables, used, case["requirement_id"])
+                selector = step.get("target")
+                rid = case["requirement_id"]
+                references = target(selector, variables, used, rid)
                 if step["op"] == "click":
+                    name = selector.get("name")
+                    scope = scope_identity(selector.get("within"))
+                    if (selector.get("role") in {"button", "link"} and name and scope in link_collections
+                            and (rid, "button", name) not in literals
+                            and not any(item.get("template") or declared_name(item) == name
+                                        for item in scoped_buttons.get(scope, []))):
+                        selector["role"] = "link"
+                        if _annotate_scope:
+                            step["unique_destination"] = True
                     if "value" in step:
                         raise ValueError("Put the element name in the click target; click does not accept value")
                     uninjected = (references & unique_names) - supplied_variables

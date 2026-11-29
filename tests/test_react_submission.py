@@ -42,6 +42,9 @@ class ReactSubmissionTests(unittest.TestCase):
             test_model=self.tests, implementation_model=self.implementation, install=False, **options)
 
     def test_source_only_test_generation_precedes_application_and_records_total_time(self):
+        (self.input / "requirements.yaml").write_text(
+            'id: R\ndescription: Show Hello in "Report results"(role=region) with report links ranked by date.\n',
+            encoding="utf-8")
         evidence = {"passed": True, "kind": "ACCEPTANCE_PASSED", "requirements": {"R": {"status": "PASSED"}}}
         with patch("infrastructure.react_agent.submission.BrowserSuite.collect",
                    return_value={"passed": True, "kind": "COLLECTION_PASSED"}):
@@ -54,6 +57,10 @@ class ReactSubmissionTests(unittest.TestCase):
             self.implementation.generate.call_args.args[0][0]["content"])["requirement_contracts"]
         self.assertIn("workflow_controls", test_contracts["website_defaults"])
         self.assertEqual(test_contracts["website_defaults"], implementation_contracts["website_defaults"])
+        [collection] = implementation_contracts["ui_declarations"]
+        self.assertEqual(collection["label"], "Report results")
+        self.assertEqual(collection["destination_role"], "link")
+        self.assertEqual(test_contracts["ui_declarations"], implementation_contracts["ui_declarations"])
         self.assertEqual(report["status"], "ACCEPTANCE_PASSED")
         self.assertTrue(report["behavior_verified"])
         self.assertGreaterEqual(report["elapsed_seconds"], report["test_generation"]["elapsed_seconds"])
