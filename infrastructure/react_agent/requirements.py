@@ -173,7 +173,7 @@ def ui_declarations(contracts: list[dict]) -> list[dict]:
             continue
         evidence = match.group(0).strip()
         record = {"id": f"UI-{len(declarations)+1}", "requirement_id": rid, "source": pointer, "evidence": evidence,
-                  "role": roles[0], "label": label, "template": True}
+                  "role": roles[0], "label": label, "template": True, "record_identity": True}
         if len(roles) > 1:
             record.update(role_alternatives=roles[1:], role_alternative_source=pointer,
                           role_alternative_evidence=evidence)

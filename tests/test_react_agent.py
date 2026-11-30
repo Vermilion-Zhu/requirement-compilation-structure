@@ -622,6 +622,8 @@ class ReactAgentTests(unittest.TestCase):
                                    "page_path_at_error": "/home"},
                   "errors": [{"message": "Target missing"}]}
         target_pass, guard_pass = ({**case, "status": "PASSED"} for case in (target, guard))
+        unrelated = {"selection_tag": "unrelated", "title": "Other baseline failure", "status": "FAILED",
+                     "errors": [{"message": "Full baseline evidence for another case"}]}
         checks = []
 
         def check(*_, selection=None, **options):
@@ -630,7 +632,7 @@ class ReactAgentTests(unittest.TestCase):
                 self.assertEqual(entry.read_text(), "baseline")
                 artifact.parent.mkdir(parents=True)
                 artifact.write_text("baseline build")
-                cases = [failed, guard_pass]
+                cases = [unrelated, failed, guard_pass]
             elif len(checks) == 2:
                 self.assertEqual(entry.read_text(), "bad patch")
                 self.assertTrue(extra.is_file())
@@ -687,6 +689,21 @@ class ReactAgentTests(unittest.TestCase):
         self.assertEqual(report["case_repairs"][target["selection_tag"]]["repair_rounds"], 5)
         self.assertEqual(report["case_repairs"][target["selection_tag"]]["failed_checks"], 3)
         self.assertEqual(len(model.requests), 6)
+        self.assertIn("Full baseline evidence for another case", model.requests[1][-1]["content"])
+        for request in model.requests[2:5]:
+            observations = json.loads(request[-1]["content"])["observations"]
+            feedback = next(item["result"] for item in observations if item["tool"] == "verify")
+            self.assertEqual(feedback["counts"], {"passed": 1, "failed": 2, "unverified": 0})
+            self.assertEqual([case["title"] for case in feedback["failed_cases"]], ["R / Target"])
+            self.assertEqual(feedback["first_failure"]["case"], "R / Target")
+            self.assertNotIn("Full baseline evidence for another case", request[-1]["content"])
+        snapshots = [json.loads(path.read_text(encoding="utf-8"))
+                     for path in (self.output / ".arc/verification").glob("feedback-*.json")]
+        rolled_back = [snapshot for snapshot in snapshots
+                       if snapshot.get("repair_trial", {}).get("outcome") == "rolled_back"]
+        self.assertEqual(len(rolled_back), 3)
+        for snapshot in rolled_back:
+            self.assertIn(unrelated, snapshot["acceptance"]["cases"])
         self.assertIn("rolled_back", model.requests[2][-1]["content"])
         self.assertIn('"/editor"', model.requests[2][-1]["content"])
         self.assertIn('"/home"', model.requests[2][-1]["content"])

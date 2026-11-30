@@ -1,6 +1,7 @@
 """Experimental public-input entry with automatic independent test compilation."""
 
 import json
+from collections import Counter
 from pathlib import Path
 import subprocess
 from time import monotonic
@@ -54,14 +55,15 @@ def accept_cases(raw, contracts, proposal, plan):
     titles = {(case["requirement_id"], case["title"]) for case in plan["cases"]}
     errors = []
     candidates = proposal["cases"]
+    entries = proposal.get("entries")
     try:
-        valid = validate_plan(raw, contracts, {"cases": candidates, "name_resolutions": resolutions},
+        valid = validate_plan(raw, contracts, {"cases": candidates, "name_resolutions": resolutions, "entries": entries},
                               require_coverage=False)
     except ValueError:
         valid = []
         for index, candidate in enumerate(candidates, 1):
             try:
-                valid.extend(validate_plan(raw, contracts, {"cases": [candidate], "name_resolutions": resolutions},
+                valid.extend(validate_plan(raw, contracts, {"cases": [candidate], "name_resolutions": resolutions, "entries": entries},
                                            require_coverage=False))
             except ValueError as error:
                 source = candidate.get("source") if isinstance(candidate, dict) else None
@@ -164,6 +166,23 @@ def compile_application(requirements: Path, output: Path, *, playwright_cli: Pat
         report["uncovered_scenarios"] = sorted(contracts["scenario_sources"].keys() - covered)
         report["uncovered_requirements"] = sorted({
             contracts["scenario_sources"][source] for source in report["uncovered_scenarios"]})
+        record_cases = Counter()
+        for case in plan["cases"]:
+            identities = set()
+            for step in case["steps"]:
+                target = step.get("target")
+                while target:
+                    record = target.get("record")
+                    if record is True:
+                        identities.add("name")
+                    elif isinstance(record, dict):
+                        identities.add("column" if "column" in record else "text")
+                    target = target.get("within")
+            record_cases.update(identities)
+        report["test_generation"]["record_cases"] = dict(record_cases)
+        print(f"[TEST PLAN] {len(covered)}/{len(contracts['scenario_sources'])} scenarios compiled | "
+              f"records by name {record_cases['name']}, visible text {record_cases['text']}, "
+              f"column {record_cases['column']}", flush=True)
         (evidence / "test-instructions.txt").write_text(PLAN_INSTRUCTIONS, encoding="utf-8")
         suite = None
         if plan["cases"]:

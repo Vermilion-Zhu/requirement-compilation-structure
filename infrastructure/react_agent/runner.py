@@ -447,7 +447,7 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                 if schedule.exhausted(trial["tag"]):
                     reuse = False
                     continue
-                return {**trial["baseline"], "repair_trial": last_trial}
+                return {**trial["baseline"], "repair_trial": last_trial, "reused_repair_baseline": trial["tag"]}
             if last_trial:
                 result["repair_trial"] = last_trial
             if not rejected:
@@ -642,7 +642,12 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                     projection = result if "passed" in result else {**result, "passed": False, "stage": "tool"}
                     deferred = schedule.deferred() if schedule is not None else ()
                     feedback = verification_feedback(projection, deferred_tags=deferred)
-                    observation = {**observation, "result": feedback}
+                    # After restoring a patch, repeat only the target's baseline evidence.
+                    # A fresh check may report other cases even when it follows a rollback.
+                    model_feedback = feedback
+                    if baseline_tag := result.get("reused_repair_baseline"):
+                        model_feedback = verification_feedback(projection, only_failed_tag=baseline_tag)
+                    observation = {**observation, "result": model_feedback}
                     failure = verification_failure_key(feedback) if schedule is None else None
                     if (schedule is not None and deferred and not schedule.active()
                             and result.get("verification_selection", {}).get("exhaustive")

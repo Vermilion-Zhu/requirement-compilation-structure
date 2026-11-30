@@ -2,7 +2,7 @@ import { expect, test, type BrowserContext, type Frame, type Locator, type Page 
 import { randomUUID } from "node:crypto";
 
 type Target = { role?: string; name?: string; text?: string; declaration?: string; within?: Target;
-  bindings?: Record<string, string>; record?: true | { column: string; value: string } };
+  bindings?: Record<string, string>; record?: true | { column: string; value: string } | { text: string } };
 type Step = { op: string; target?: Target; value?: string | number | string[]; key?: string; url?: string; actor?: string;
   check?: string; items?: Target | Target[];
   scope_source?: string;
@@ -32,22 +32,24 @@ function declaredName(value: string, variables: Record<string, string>, bindings
 }
 
 async function locate(scope: Page | Locator, target: Target, variables: Record<string, string>,
-  declarations: Record<string, Declaration>, collection?: Target): Promise<Locator> {
+  declarations: Record<string, Declaration>, collection?: Target, requireUniqueRecord = true): Promise<Locator> {
   const declaration = target.declaration ? declarations[target.declaration] : undefined;
   const explicitParent = target.within ? await locate(scope, target.within, variables, declarations, collection) : undefined;
-  if (typeof target.record === "object" && explicitParent) {
-    return locateRecord(explicitParent, target.record.column, interpolate(target.record.value, variables));
+  if (typeof target.record === "object" && "column" in target.record && explicitParent) {
+    return locateRecord(explicitParent, target.record.column,
+      interpolate(target.record.value, variables), requireUniqueRecord);
   }
-  let parent = explicitParent ?? scope;
+  let recordParent = explicitParent;
   if (!explicitParent && declaration?.container && declaration.container !== collection?.declaration) {
     const owner = declarations[declaration.container];
     const ownerName = owner.resolved_accessible_name ?? owner.default_accessible_name ?? owner.label;
     if (!collection?.name || owner.role !== collection.role
         || declaredName(ownerName, variables, target.bindings) !== interpolate(collection.name, variables)) {
-      parent = await locate(scope, { declaration: declaration.container, bindings: target.bindings },
+      recordParent = await locate(scope, { declaration: declaration.container, bindings: target.bindings },
         variables, declarations, collection);
     }
   }
+  const parent = recordParent ?? scope;
   if (target.text) return parent.getByText(interpolate(target.text, variables), { exact: true });
   const role = declaration?.role ?? target.role;
   if (!role) throw new Error("A target needs a declared role or text");
@@ -56,10 +58,16 @@ async function locate(scope: Page | Locator, target: Target, variables: Record<s
         variables, target.bindings) : undefined;
   const byRole = (candidate: string) =>
     parent.getByRole(candidate as Parameters<Page["getByRole"]>[0], { name, exact: true });
-  const result = (declaration?.role_alternatives ?? []).reduce((current, alternate) => current.or(byRole(alternate)), byRole(role));
-  if (target.record === true) {
-    if (explicitParent) await expect(explicitParent, "Expected one collection for the record").toHaveCount(1);
-    await expect(result, `Expected one record named ${name}`).toHaveCount(1);
+  let result = (declaration?.role_alternatives ?? []).reduce((current, alternate) => current.or(byRole(alternate)), byRole(role));
+  const identityText = typeof target.record === "object" && "text" in target.record
+    ? interpolate(target.record.text, variables) : undefined;
+  if (identityText !== undefined) {
+    if (!identityText.trim()) throw new Error("Record identity must be nonempty");
+    result = result.filter({ has: result.page().getByText(identityText, { exact: true }).filter({ visible: true }) });
+  }
+  if (target.record === true || identityText !== undefined) {
+    if (recordParent) await expect(recordParent, "Expected one collection for the record").toHaveCount(1);
+    if (requireUniqueRecord) await expect(result, `Expected one record with identity ${identityText ?? name}`).toHaveCount(1);
   }
   return result;
 }
@@ -115,7 +123,7 @@ async function readRecordColumn(scope: Locator, column: string, checkLayout = fa
   }, checkLayout);
 }
 
-async function locateRecord(table: Locator, column: string, identity: string): Promise<Locator> {
+async function locateRecord(table: Locator, column: string, identity: string, requireUniqueRecord: boolean): Promise<Locator> {
   const value = identity.replace(/\s+/g, " ").trim();
   if (!value) throw new Error("Record identity must be nonempty");
   let columnIndex = 0;
@@ -125,8 +133,9 @@ async function locateRecord(table: Locator, column: string, identity: string): P
     const state = await readRecordColumn(table, column, true);
     columnIndex = state.columnIndex ?? 0;
     const issue = state.issue ?? (state.unsupportedLayout ? "Nested rows or merged columns" : "");
-    return { matches: state.cells.filter(cell => cell === value).length, issue };
-  }, { message: `Locate one record by ${column} = ${value}` }).toEqual({ matches: 1, issue: "" });
+    const matches = requireUniqueRecord ? state.cells.filter(cell => cell === value).length : null;
+    return { matches, issue };
+  }, { message: `Locate record by ${column} = ${value}` }).toEqual({ matches: requireUniqueRecord ? 1 : null, issue: "" });
   const pattern = new RegExp("^\\s*" + value.split(" ").map(escapeRegExp).join("\\s+") + "\\s*$");
   const cell = table.page().locator(`:scope > :nth-child(${columnIndex + 1}):is(td,th,[role="cell"],[role="gridcell"],[role="rowheader"])`)
     .filter({ hasText: pattern, visible: true });
@@ -229,7 +238,8 @@ async function executeStep(page: Page, step: Step, variables: Record<string, str
     return;
   }
   const target = step.target!;
-  const locator = await locate(page, target, variables, declarations);
+  const requireUniqueRecord = step.op !== "expect" || (step.check !== "hidden" && step.check !== "count");
+  const locator = await locate(page, target, variables, declarations, undefined, requireUniqueRecord);
   const value = typeof step.value === "string" ? interpolate(step.value, variables) : step.value;
   switch (step.op) {
     case "click":

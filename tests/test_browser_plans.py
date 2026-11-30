@@ -129,22 +129,118 @@ description: 'Click Save to show "Saved"(role=status) with "Undo"(role=button). 
         candidate["cases"][0]["steps"][1]["target"]["within"]["within"] = {"declaration": ui["Archive"]["id"]}
         with self.assertRaisesRegex(ValueError, "Saved shipments"):
             validate_plan(raw, contracts, candidate)
-        record_without_collection = deepcopy(plan["cases"][0]["steps"][1]["target"]["within"])
-        del record_without_collection["within"]
-        candidate["cases"][0]["steps"][1]["target"] = {"role": "button", "name": "Edit",
-                                                        "within": record_without_collection}
-        with self.assertRaisesRegex(ValueError, "declared collection"):
-            validate_plan(raw, contracts, candidate)
+
+    def test_declared_records_compile_as_targets_and_scopes_with_implicit_ownership(self):
+        raw, contracts, plan, ui = self.named_record_plan()
+        steps = plan["cases"][0]["steps"]
+        record = {"declaration": ui["Record {tracking ID}"]["id"],
+                  "bindings": {"tracking ID": "shipment"}}
+        steps[1] = {"op": "click", "target": {"declaration": ui["Delete"]["id"], "within": dict(record)}}
+        steps[2:] = [{"op": "expect", "check": "count", "value": 0, "target": {**record, "record": True}}]
+        [compiled] = validate_plan(raw, contracts, plan)
+        self.assertTrue(compiled["steps"][1]["target"]["within"]["record"])
+        self.assertTrue(compiled["steps"][2]["target"]["record"])
+        steps[1]["target"] = {"role": "button", "name": "Delete", "within": dict(record)}
+        [compiled] = validate_plan(raw, contracts, plan)
+        self.assertTrue(compiled["steps"][1]["target"]["within"]["record"])
+        steps[1]["target"]["within"]["selector"] = ".guess"
+        with self.assertRaisesRegex(ValueError, r"step 2: target.within: Unknown target options 'selector'"):
+            validate_plan(raw, contracts, plan)
+
+    def shared_entry_plan(self):
+        self.input.joinpath("requirements.yaml").write_text(
+            'id: R\ndescription: Open a shipment from the list and confirm it in the shipment detail. '
+            'Inspect the route and history.\n', encoding="utf-8")
+        entry = {"source": "requirements.yaml#/description",
+                 "click": {"role": "link", "name": "${shipment}"},
+                 "arrival": {"role": "heading", "name": "${shipment}",
+                             "within": {"role": "region", "name": "Shipment detail"}}}
+        cases = []
+        for suffix, expected in (("route", "S-01 · North · 08:00"), ("history", "Shipment created")):
+            cases.append({"requirement_id": "R", "title": suffix, "source": entry["source"],
+                          "variables": {"shipment": {"value": "S-01"}},
+                          "steps": [{"op": "goto", "url": "/"}, {"op": "enter", "entry": "openShipment"},
+                                    {"op": "expect", "check": "contains_text",
+                                     "target": {"role": "region", "name": "Shipment detail"}, "value": expected}]})
+        return {"entries": {"openShipment": entry}, "cases": cases}
+
+    def test_shared_entry_expands_to_a_checked_transition_for_each_case(self):
+        from infrastructure.react_agent.submission import accept_cases
+
+        proposal = self.shared_entry_plan()
+        raw, contracts = compile_requirements(self.input)
+        plan = {"cases": [], "name_resolutions": {}}
+        self.assertEqual(accept_cases(raw, contracts, proposal, plan), [])
+        cases = validate_plan(raw, contracts, plan)
+        for case in cases:
+            self.assertEqual([step["op"] for step in case["steps"]], ["goto", "expect", "click", "expect", "expect"])
+            self.assertEqual(case["steps"][1]["check"], "hidden")
+            self.assertEqual(case["steps"][3]["check"], "visible")
+            self.assertEqual(case["steps"][3]["target"], proposal["entries"]["openShipment"]["arrival"])
+        proposal["cases"][0]["steps"][1]["entry"] = "missing"
+        with self.assertRaisesRegex(ValueError, "Unknown shared entry 'missing'"):
+            validate_plan(raw, contracts, proposal)
+
+    @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
+    def test_shared_entry_rejects_a_stale_or_missing_destination(self):
+        plan = self.shared_entry_plan()
+        for mode in ("inert", "stale"):
+            case = deepcopy(plan["cases"][0])
+            case["title"] = mode
+            case["steps"][0]["url"] = "/" + mode
+            plan["cases"].append(case)
+        directory = self.root / "entries"
+        compile_plan(self.input, directory, plan)
+        suite = BrowserSuite(directory, Path(os.environ["REACT_PLAYWRIGHT_CLI"]),
+                             channel=os.environ.get("REACT_BROWSER_CHANNEL"), max_failures=0)
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                detail = '<section aria-label="Shipment detail"><h1>S-01</h1><p>S-01 · North · 08:00</p><p>Shipment created</p></section>'
+                if self.path == "/detail":
+                    content = detail
+                else:
+                    href = "/inert" if self.path == "/inert" else "/detail"
+                    content = f'<h1>S-01</h1><a href="{href}">S-01</a>'
+                    if self.path == "/stale":
+                        content += detail
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(content.encode())
+
+            def log_message(self, *args):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                result = suite(f"http://127.0.0.1:{server.server_port}", self.root / "entry-results", 90)
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+        self.assertEqual({case["title"]: case["status"] for case in result["cases"]},
+                         {"R / route": "PASSED", "R / history": "PASSED", "R / inert": "FAILED", "R / stale": "FAILED"})
+        self.assertEqual({case["title"]: case["plan_failure"]["step"]["number"] for case in result["cases"]
+                          if not case["passed"]}, {"R / inert": 4, "R / stale": 2})
 
     @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
     def test_browser_actions_resolve_one_record_before_looking_for_the_control(self):
         _, _, plan, ui = self.named_record_plan()
         case = plan["cases"][0]
         cases = []
-        for layout in ("row", "listitem", "group", "duplicate", "foreign_role", "dispatch"):
+        for layout in ("row", "listitem", "group", "duplicate", "foreign_role", "dispatch", "visible_text"):
             candidate = deepcopy(case)
             candidate["title"] = layout
             candidate["steps"][0]["url"] = "/" + layout
+            if layout in {"row", "listitem", "group"}:
+                record = candidate["steps"][1]["target"]["within"]
+                record.pop("within")
+                record.pop("record")
+                candidate["steps"].insert(1, {"op": "expect", "check": "visible", "target": dict(record)})
+                candidate["steps"].append({"op": "expect", "check": "count", "value": 0,
+                                           "target": {**record, "record": True}})
             if layout == "dispatch":
                 candidate.pop("variables")
                 candidate["steps"][1]["target"] = {"declaration": ui["Remove"]["id"], "within": {
@@ -153,6 +249,11 @@ description: 'Click Save to show "Saved"(role=status) with "Undo"(role=button). 
                 candidate["steps"][2]["target"] = {"text": "Removed Dispatch A"}
                 candidate["steps"].append({"op": "expect", "check": "visible",
                                            "target": {"role": "listitem", "name": "Dispatch B"}})
+            if layout == "visible_text":
+                record = {"role": "row", "record": {"text": "${shipment}"},
+                          "within": {"declaration": ui["Saved shipments"]["id"]}}
+                candidate["steps"][1]["target"] = {"role": "button", "name": "Delete", "within": record}
+                candidate["steps"].append({"op": "expect", "check": "count", "value": 0, "target": record})
             cases.append(candidate)
         plan["cases"] = cases
         directory = self.root / "record-browser"
@@ -172,13 +273,13 @@ description: 'Click Save to show "Saved"(role=status) with "Undo"(role=button). 
 <li aria-label="Dispatch A"><button onclick="this.parentElement.remove(); document.querySelector('output').textContent='Removed Dispatch A'">Remove</button></li>
 </ul><output></output>''')
                     return
-                role = {"duplicate": "row", "foreign_role": "list"}.get(layout, layout)
+                role = {"duplicate": "row", "foreign_role": "list", "visible_text": "row"}.get(layout, layout)
                 duplicate = '<div role="group" aria-label="Record S-01">Duplicate shipment</div>' if layout == "duplicate" else ""
                 self.wfile.write(f'''<section aria-label="Archive">
 <div role="group" aria-label="Record S-01"><button>Delete</button></div></section>
 <section aria-label="Saved shipments">
-<div role="{role}" aria-label="Record S-02"><button>Delete</button></div>
-<div role="{role}" aria-label="Record S-01"><button onclick="document.querySelector('output').textContent='Deleted S-01'">Delete</button></div>
+<div role="{role}" aria-label="Record S-02"><span>S-010</span><button>Delete</button></div>
+<div role="{role}" aria-label="Record S-01"><span>S-01</span><button onclick="this.parentElement.remove(); document.querySelector('output').textContent='Deleted S-01'">Delete</button></div>
 {duplicate}</section><output></output>'''.encode())
 
             def log_message(self, *args):
@@ -194,7 +295,7 @@ description: 'Click Save to show "Saved"(role=status) with "Undo"(role=button). 
                 thread.join(timeout=5)
         self.assertEqual({case["title"]: case["status"] for case in report["cases"]}, {
             "R / row": "PASSED", "R / listitem": "PASSED", "R / group": "PASSED", "R / dispatch": "PASSED",
-            "R / duplicate": "FAILED", "R / foreign_role": "FAILED",
+            "R / duplicate": "FAILED", "R / foreign_role": "FAILED", "R / visible_text": "PASSED",
         }, report)
         for case in report["cases"]:
             if not case["passed"]:

@@ -95,7 +95,7 @@ def record_failure_details(headline: str) -> dict | None:
     return details
 
 
-def verification_feedback(result: dict, *, deferred_tags=()) -> dict:
+def verification_feedback(result: dict, *, deferred_tags=(), only_failed_tag=None) -> dict:
     """Summarize case inventory while keeping failure evidence available inline."""
     feedback = {"passed": bool(result.get("passed"))}
     if "repair_trial" in result:
@@ -132,18 +132,21 @@ def verification_feedback(result: dict, *, deferred_tags=()) -> dict:
         feedback["diagnostics"] = acceptance
         return feedback
 
-    deferred = [case["title"] for case in failures if case.get("selection_tag") in deferred_tags]
-    if deferred:
-        feedback["deferred_cases"] = deferred
-        failures = [case for case in failures if case.get("selection_tag") not in deferred_tags]
+    if only_failed_tag is None:
+        deferred = [case["title"] for case in failures if case.get("selection_tag") in deferred_tags]
+        if deferred:
+            feedback["deferred_cases"] = deferred
+            failures = [case for case in failures if case.get("selection_tag") not in deferred_tags]
+        for key in ("error", "errors", "runner_notes"):
+            if acceptance.get(key):
+                feedback[key] = acceptance[key]
+        failed_requirements = [rid for rid, item in acceptance.get("requirements", {}).items()
+                               if item.get("status") == "FAILED"]
+        if failed_requirements:
+            feedback["failed_requirements"] = failed_requirements
+    else:
+        failures = [case for case in failures if case.get("selection_tag") == only_failed_tag]
     feedback["failed_cases"] = failures
-    for key in ("error", "errors", "runner_notes"):
-        if acceptance.get(key):
-            feedback[key] = acceptance[key]
-    failed_requirements = [rid for rid, item in acceptance.get("requirements", {}).items()
-                           if item.get("status") == "FAILED"]
-    if failed_requirements:
-        feedback["failed_requirements"] = failed_requirements
 
     if not failures:
         return feedback

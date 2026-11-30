@@ -16,6 +16,7 @@ ACTIONS = {"click", "hover", "fill", "press", "select_option", "check", "uncheck
 ASSERTIONS = {"visible", "hidden", "count", "text", "contains_text", "not_contains_text", "value", "attribute",
               "accessible_name", "checked", "record_keys", "relative_order", "numeric_order"}
 CHECKABLE_ROLES = {"checkbox", "radio", "switch", "menuitemcheckbox", "menuitemradio"}
+RECORD_ROLES = {"row", "listitem", "group", "region", "article"}
 VARIABLE = re.compile(r"\$\{([\w.]+)\}")
 DECLARATION_SLOT = re.compile(r"\{([^{}]+)\}")
 EXCLUSION_CLAUSES = tuple(re.compile(expression, re.I | re.M) for expression in (
@@ -50,6 +51,15 @@ Scope clicks on global navigation links to the primary navigation landmark, even
 If the source allows different pages after an action, return through the stated entry path
 and reach the common destination from there. Avoid a click available in only one allowed state.
 Start each case with goto using the original entry path.
+When cases repeat the same source-required navigation, return one top-level entries item and
+reference it with {"op":"enter","entry":"openItem"} in each case, even for different records.
+For example, "entries":{"openItem":{"source":"requirements.yaml#/children/0/scenarios/0/steps/0/When",
+"click":{"role":"link","name":"${itemTitle}","within":{"role":"region","name":"Results"}},
+"arrival":{"role":"heading","name":"${itemTitle}"}}}. Each case defines itemTitle in its own variables.
+Use an arrival target that distinguishes the detail from the list and is absent before the click.
+The compiler expands this into ordinary browser steps. Do not jump from seeing an item title
+in a list to checking its detail. Use contains_text on a named region when the source requires
+content inside it without requiring a standalone text element.
 
 Steps have op and relevant fields. goto uses url (same-origin path), reload has no target.
 For source workflows with different signed-in users, give each a separate session using
@@ -59,9 +69,12 @@ session. All actors share the case's application data and sign in through the vi
 Other steps use target. A target is {role,name}, {text}, or {declaration:"UI-id"}.
 Targets can have within with another target. Role/name matching is exact.
 For a control inside one source-identified record, scope the action's within to that record.
-A named record uses {declaration:"UI-id",bindings:{...},record:true}; include its declared collection as within.
-For an identity in a declared table column, use {record:{column:"declared header",value:"case identity"},
-within:{declaration:"table-id"}} as the record scope. Use only the source's identity and allowed roles.
+A named record uses the regular declaration and bindings, either as target for an assertion
+or as within for a control. The declaration supplies its collection and permitted roles.
+For a record identified by a table column, use {record:{column:"declared header",value:"case identity"},
+within:{declaration:"table-id"}} only when that table and column are in ui_declarations.
+When the source identifies a record by visible text without such a table declaration, use
+{role:"row",record:{text:"exact identity"}} (or the original record role), scoped to the original collection if given.
 Scope submit actions to the original named form or dialog. Check uniqueness within the
 scope required by the original clause.
 Prefer compiled UI declarations, which enforce declared ownership and default accessible names.
@@ -163,6 +176,33 @@ def resolve_names(raw: dict, contracts: dict, resolutions: dict) -> dict:
     return declarations
 
 
+def expand_entry_steps(steps: list, entries, raw: dict) -> list:
+    expanded = []
+    for index, step in enumerate(steps, 1):
+        if not isinstance(step, dict) or step.get("op") != "enter":
+            expanded.append(step)
+            continue
+        name = step.get("entry")
+        if step.keys() != {"op", "entry"} or not isinstance(name, str) or not name.strip():
+            raise ValueError(f"Step {index}: enter needs the name of a shared entry")
+        if not isinstance(entries, dict) or name not in entries:
+            raise ValueError(f"Step {index}: Unknown shared entry {name!r}")
+        entry = entries[name]
+        if not isinstance(entry, dict) or entry.keys() != {"source", "click", "arrival"}:
+            raise ValueError(f"Shared entry {name!r} needs source, click and arrival")
+        if not isinstance(resolve_source(raw, entry["source"]), str):
+            raise ValueError(f"Shared entry {name!r} must cite a requirement clause")
+        click, arrival = entry["click"], entry["arrival"]
+        if not isinstance(click, dict) or not isinstance(arrival, dict) or click == arrival:
+            raise ValueError(f"Shared entry {name!r} needs distinct click and arrival targets")
+        expanded.extend((
+            {"op": "expect", "check": "hidden", "target": deepcopy(arrival)},
+            {"op": "click", "target": deepcopy(click)},
+            {"op": "expect", "check": "visible", "target": deepcopy(arrival)},
+        ))
+    return expanded
+
+
 def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=True, _annotate_scope=False) -> list[dict]:
     if not isinstance(plan, dict):
         raise ValueError("A browser-test plan must be an object")
@@ -220,12 +260,21 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
     def scope_owners(scope, owners):
         """Match only source-linked owners actually named by the locator chain."""
         matches = set()
+        seen = set()
         while isinstance(scope, dict):
             uid = scope.get("declaration")
             identity = scope_identity(scope) if uid is None else None
             matches.update(owner["id"] for owner in owners
                            if uid == owner["id"] or identity == (owner["role"], declared_name(owner)))
-            scope = scope.get("within")
+            if "within" in scope:
+                scope = scope["within"]
+            else:
+                declaration = referenced_declaration(scope)
+                parent = declaration.get("container") if declaration else None
+                if not parent or parent in seen:
+                    break
+                seen.add(parent)
+                scope = {"declaration": parent}
         return matches
 
     def require_scope_choice(value, declaration):
@@ -283,16 +332,19 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                              f"for the parent named in the source: {expected}.")
         return source
 
-    def target(value, variables, used, rid, *, scope_target=False):
+    def target(value, variables, used, rid, *, location="target"):
         if not isinstance(value, dict):
             raise ValueError("A UI action needs a target")
-        fields = {"role", "name", "text", "declaration", "within", "bindings"}
-        if scope_target:
-            fields.add("record")
-        if set(value) - fields:
-            raise ValueError("Unknown target options; use exact semantic selectors and within")
+        fields = {"role", "name", "text", "declaration", "within", "bindings", "record"}
+        if unknown := sorted(set(value) - fields):
+            raise ValueError(f"{location}: Unknown target options {', '.join(map(repr, unknown))}; "
+                             "use role/name, text, a declaration, or a source-declared record")
+        source_declaration = referenced_declaration(value)
+        if source_declaration and source_declaration.get("record_identity"):
+            value.setdefault("record", True)
         record = value.get("record")
-        column_record = "record" in value and record is not True
+        text_record = isinstance(record, dict) and "text" in record
+        column_record = "record" in value and record is not True and not text_record
         selectors = sum(key in value for key in ("role", "text", "declaration")) + column_record
         if selectors != 1:
             raise ValueError("A target needs exactly one role, text, declaration or record column selector")
@@ -337,8 +389,10 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                     declaration["requirement_id"] != rid and parent["role"] in {"region", "row", "listitem"}
                     and scope_key
                     and scope_key[0] == parent["role"] and bool(scope_key[1]))
-                inside_record = isinstance(scope, dict) and "record" in scope and (
-                    scope.get("declaration") == owner or bool(scope_owners(scope.get("within"), [parent])))
+                scoped_declaration = referenced_declaration(scope) if isinstance(scope, dict) else None
+                inside_record = isinstance(scope, dict) and (
+                    "record" in scope or (scoped_declaration and scoped_declaration.get("record_identity"))) and bool(
+                    scope_owners(scope, [parent]))
                 if not same_owner and not reused_for_another_record and not inside_record:
                     raise ValueError(f"Declared names and ownership come from the compiled contract: "
                                      f"use the declared container {name!r} ({owner}) for {declaration['label']!r}.")
@@ -380,20 +434,27 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
         for field in ("name", "text"):
             references.update(VARIABLE.findall(value.get(field, "")))
         if "within" in value:
-            references.update(target(value["within"], variables, used, rid, scope_target=True))
+            references.update(target(value["within"], variables, used, rid, location=f"{location}.within"))
         if record is True:
             declaration = referenced_declaration(value)
-            if not declaration or declaration["role"] not in {"row", "listitem", "group", "region"}:
+            if not declaration or declaration["role"] not in RECORD_ROLES:
                 raise ValueError("A named record needs a declared record target")
-            if ("within" in value and scope_identity(value["within"]) not in record_collections
-                    or "within" not in value and declaration.get("container")):
+            if "within" in value and scope_identity(value["within"]) not in record_collections:
                 raise ValueError("Use the named record's declared collection")
+        elif text_record:
+            label = record["text"]
+            if (record.keys() != {"text"} or not isinstance(label, str) or not label.strip()
+                    or value.get("role") not in RECORD_ROLES):
+                raise ValueError(f"{location}: a visible record identity needs a semantic record role and record.text")
+            references.update(VARIABLE.findall(label))
         elif column_record:
             if (not isinstance(record, dict) or record.keys() != {"column", "value"}
                     or any(not isinstance(text, str) or not text.strip() for text in record.values())):
                 raise ValueError("A record target needs a column and a nonempty identity value")
             if record["column"] not in declared_columns.get(scope_identity(value.get("within")), ()):
-                raise ValueError("A record action needs a source-declared table and column")
+                raise ValueError(f"{location}: A record action needs a source-declared table and column; for an "
+                                 "identity stated as visible text, use {role:\"row\",record:{text:\"exact identity\"}} "
+                                 "with the original record role")
             references.update(VARIABLE.findall(record["value"]))
         return references
 
@@ -436,6 +497,7 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
             raise ValueError("Each case needs steps")
         if not isinstance(steps[0], dict) or steps[0].get("op") != "goto":
             raise ValueError("Each fresh browser case must start with navigation")
+        case["steps"] = steps = expand_entry_steps(steps, plan.get("entries"), raw)
         used = set()
         unique_names = {name for name, item in variables.items() if item.get("unique")}
         supplied_variables = set()
@@ -477,7 +539,7 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
             elif step["op"] != "reload":
                 selector = step.get("target")
                 rid = case["requirement_id"]
-                references = target(selector, variables, used, rid)
+                references = target(selector, variables, used, rid, location=f"step {index}: target")
                 if step["op"] == "click":
                     name = selector.get("name")
                     scope = scope_identity(selector.get("within"))
