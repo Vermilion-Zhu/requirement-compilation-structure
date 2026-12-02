@@ -959,6 +959,19 @@ document.querySelector('#history').onclick = () => setTimeout(() => {{
         step.update(target={"text": "Book trip"}, value="trip")
         validate_plan(self.raw, self.contracts, plan)
 
+    def test_order_check_refuses_an_unreadable_role_before_freezing(self):
+        plan = self.plan()
+        plan["cases"][0]["steps"].append({"op": "expect", "check": "numeric_order",
+            "target": {"role": "region", "name": "Results"}, "items": {"role": "text", "name": "Amount"},
+            "comparison": "nondecreasing"})
+        with self.assertRaisesRegex(ValueError, "Unsupported Playwright role"):
+            validate_plan(self.raw, self.contracts, plan)
+
+    def test_unsupported_role_in_referenced_declaration_cannot_bypass_validation(self):
+        self.contracts["ui_declarations"][0]["role"] = "not-a-role"
+        with self.assertRaisesRegex(ValueError, "Unsupported Playwright role.*declaration UI-1"):
+            validate_plan(self.raw, self.contracts, self.plan())
+
     def test_order_checks_require_a_scope_and_distinct_record_targets(self):
         plan = self.plan()
         step = {"op": "expect", "check": "relative_order", "target": {"role": "region", "name": "Results"},

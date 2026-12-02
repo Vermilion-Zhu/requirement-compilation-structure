@@ -15,6 +15,16 @@ from infrastructure.utils.files import save_json, save_text
 ACTIONS = {"click", "hover", "fill", "press", "select_option", "check", "uncheck", "expect", "goto", "reload"}
 ASSERTIONS = {"visible", "hidden", "count", "text", "contains_text", "not_contains_text", "value", "attribute",
               "accessible_name", "checked", "record_keys", "relative_order", "numeric_order"}
+# getByRole's public role union in the pinned Playwright 1.55.0 driver.
+PLAYWRIGHT_ROLES = frozenset("""
+    alert alertdialog application article banner blockquote button caption cell checkbox code columnheader
+    combobox complementary contentinfo definition deletion dialog directory document emphasis feed figure
+    form generic grid gridcell group heading img insertion link list listbox listitem log main marquee math
+    meter menu menubar menuitem menuitemcheckbox menuitemradio navigation none note option paragraph
+    presentation progressbar radio radiogroup region row rowgroup rowheader scrollbar search searchbox
+    separator slider spinbutton status strong subscript superscript switch tab table tablist tabpanel term
+    textbox time timer toolbar tooltip tree treegrid treeitem
+""".split())
 CHECKABLE_ROLES = {"checkbox", "radio", "switch", "menuitemcheckbox", "menuitemradio"}
 RECORD_ROLES = {"row", "listitem", "group", "region", "article"}
 VARIABLE = re.compile(r"\$\{([\w.]+)\}")
@@ -409,6 +419,9 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                 if current["id"] in chain:
                     raise ValueError("Cyclic declaration containers")
                 chain.add(current["id"])
+                if PLAYWRIGHT_ROLES.isdisjoint([current["role"], *current.get("role_alternatives", [])]):
+                    raise ValueError(f"{location}: Unsupported Playwright role {current['role']!r} "
+                                     f"in declaration {current['id']}")
                 used.add(current["id"])
                 name = declared_name(current)
                 slots = DECLARATION_SLOT.findall(name)
@@ -431,6 +444,9 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                 raise ValueError("Target fields must be nonempty strings")
         if "role" in value and VARIABLE.search(value["role"]):
             raise ValueError("Roles must be declared statically")
+        if "role" in value and value["role"] not in PLAYWRIGHT_ROLES:
+            raise ValueError(f"{location}: Unsupported Playwright role {value['role']!r}. "
+                             "Use a source-backed role or declaration; use {text} only for actual visible text.")
         for field in ("name", "text"):
             references.update(VARIABLE.findall(value.get(field, "")))
         if "within" in value:
@@ -611,8 +627,8 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                         if step.get("comparison") not in ("nondecreasing", "nonincreasing"):
                             raise ValueError("Numeric order needs a nondecreasing or nonincreasing comparison")
                         items = [items]
-                    for item in items:
-                        target(item, variables, used, case["requirement_id"])
+                    for position, item in enumerate(items, 1):
+                        target(item, variables, used, case["requirement_id"], location=f"step {index}: item {position}")
                     if len({json.dumps(item, sort_keys=True) for item in items}) != len(items):
                         raise ValueError("Relative order needs distinct record targets")
                 elif check == "checked":
