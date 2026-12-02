@@ -288,11 +288,8 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
         if (case.get("status") != "FAILED" or location.get("source") != target["source"]
                 or not isinstance(step_number, int) or not 1 <= step_number <= target["step_count"]):
             return None
-        branch = target["scenario_id"].partition("#")[2].split("/")[:3]
-        guards = [key for key, (item, _) in verified_cases.items()
-                  if item.get("status") == "PASSED" and (
-                      schedule.cases[key]["requirement_id"] == target["requirement_id"]
-                      or schedule.cases[key]["scenario_id"].partition("#")[2].split("/")[:3] == branch)][:2]
+        passed_tags = [key for key, (item, _) in verified_cases.items() if item.get("status") == "PASSED"]
+        guards = schedule.repair_guards(tag, location["step"], passed_tags, contracts["ui_declarations"])
         try:
             checkpoint = workspace.repair_checkpoint()
         except (OSError, ValueError) as error:

@@ -49,6 +49,30 @@ class AcceptanceSchedule:
             return "untested", untested[:self.batch_size]
         return "full", None
 
+    def repair_guards(self, tag: str, step: dict, passed_tags: list[str], declarations: list[dict]) -> list[str]:
+        """Use the two existing regression slots for already passing owners of the failing control."""
+        target = self.cases[tag]
+        branch = target["scenario_id"].partition("#")[2].split("/")[:3]
+        peers = [key for key in passed_tags if self.cases[key]["requirement_id"] == target["requirement_id"]
+                 or self.cases[key]["scenario_id"].partition("#")[2].split("/")[:3] == branch]
+        control = step.get("target") or {}
+        if control.get("declaration"):
+            owners = {d["requirement_id"] for d in declarations if d["id"] == control["declaration"]}
+            candidates = passed_tags
+        else:
+            owners = {d["requirement_id"] for d in declarations if control.get("name")
+                      and (d["role"], d["label"]) == (control.get("role"), control["name"])}
+            candidates = peers
+        guards = []
+        # Common names with many owners provide too little evidence to displace branch guards.
+        if len(owners) <= 2:
+            for key in candidates:
+                owner = self.cases[key]["requirement_id"]
+                if owner in owners:
+                    guards.append(key)
+                    owners.remove(owner)
+        return list(dict.fromkeys([*guards, *peers]))[:2]
+
     def observe(self, evidence: dict, *, retain=True) -> None:
         if evidence.get("kind") not in {"ACCEPTANCE_PASSED", "ASSERTION_FAILURE"}:
             return

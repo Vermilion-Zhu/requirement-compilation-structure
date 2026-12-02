@@ -15,6 +15,17 @@ class AcceptanceScheduleTests(unittest.TestCase):
         schedule.observe({"kind": kind, "cases": [{"selection_tag": tag, "status": status,
                           "plan_failure": {"step": {"number": step, "op": "click"}}}]})
 
+    def test_failed_control_owner_is_guarded_within_the_existing_two_slots(self):
+        cases = [{"selection_tag": name, "requirement_id": name, "scenario_id": f"spec#/children/0/{name}"}
+                 for name in ["login", "landing", "owner", "payment", "other"]]
+        schedule = AcceptanceSchedule(cases)
+        declarations = [{"id": "c1", "requirement_id": "owner", "role": "combobox", "label": "Class"}]
+        passed = ["login", "landing", "owner"]
+        step = {"target": {"role": "combobox", "name": "Class"}}
+        self.assertEqual(schedule.repair_guards("payment", step, passed, declarations), ["owner", "login"])
+        self.assertEqual(schedule.repair_guards("payment", {}, passed, declarations), ["login", "landing"])
+        self.assertEqual(schedule.repair_guards("payment", step, passed[:2], declarations), passed[:2])
+
     def test_case_budget_survives_changes_in_the_failing_step(self):
         schedule = self.make_schedule(15)
         tag = "@arc-case0"
