@@ -35,6 +35,9 @@ EXCLUSION_CLAUSES = tuple(re.compile(expression, re.I | re.M) for expression in 
     r"(?:^|[.;]\s+)\s*(?:within|inside)\s+(?P<owner>[^,;\r\n.!?]+?),\s*"
     r"(?P<child>[^;\r\n.!?]+?)\s+(?:does|do|must)\s+not\s+contain\b",
 ))
+NAVIGATION_CLAUSE = re.compile(
+    r"(?:Open|Click|Select|Choose|Activate) (?P<items>[^.;\n]+?) (?:in|through|from) (?P<area>[^.;\n]+)[.;]?",
+    re.I)
 
 PLAN_INSTRUCTIONS = """Compile original website requirements into executable browser-test plans.
 Return {"cases":[{"requirement_id":"...","source":"requirements.yaml#/...",
@@ -58,6 +61,8 @@ after that sequence.
 Apply website_defaults to properties the original source leaves unspecified, including action roles.
 After asynchronous submissions, assert the original success state before continuing navigation.
 Scope clicks on global navigation links to the primary navigation landmark, even on detail pages.
+When two named navigation areas offer the same action, use within to select the one
+in the scenario. Keep prose-declared named amount regions in the row or panel they belong to.
 If the source allows different pages after an action, return through the stated entry path
 and reach the common destination from there. Avoid a click available in only one allowed state.
 Start each case with goto using the original entry path.
@@ -247,8 +252,24 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
     scoped_buttons = {}
     declared_columns = {}
     record_collections = set()
+    navigation_actions = {}
+    navigation_areas = {}
+    named_amounts = set()
     for declaration in declarations.values():
         label = declared_name(declaration)
+        if declaration.get("amount_region_source"):
+            named_amounts.add((declaration["requirement_id"], label))
+        if declaration["role"] == "navigation":
+            if not declaration.get("template"):
+                navigation_areas.setdefault(label, []).append(declaration)
+            for action in declaration.get("navigation_actions", {}):
+                navigation_actions.setdefault(action, {}).setdefault(label, set())
+        allowed = {declaration["role"], *declaration.get("role_alternatives", [])}
+        if allowed and allowed <= {"link", "button"} and not declaration.get("template"):
+            for uid in [declaration.get("container"), *(item["container"] for item in declaration.get("container_options", []))]:
+                parent = declarations.get(uid)
+                if parent and parent["role"] == "navigation":
+                    navigation_actions.setdefault(label, {}).setdefault(declared_name(parent), set()).add(frozenset(allowed))
         if declaration["role"] in {"region", "list", "table", "grid", "treegrid", "group", "feed"} and label:
             record_collections.add((declaration["role"], label))
         if declaration.get("columns") and not declaration.get("template"):
@@ -287,6 +308,28 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                 scope = {"declaration": parent}
         return matches
 
+    def scoped_navigation(selector, location):
+        declaration = referenced_declaration(selector) or {}
+        role = declaration.get("role", selector.get("role"))
+        name = declared_name(declaration) if declaration else selector.get("name")
+        options = navigation_actions.get(name, {}) if isinstance(name, str) and role in {"link", "button"} else {}
+        if not options:
+            return None
+        parent = selector.get("within")
+        if parent is None and (uid := declaration.get("container")):
+            parent = {"declaration": uid}
+        if parent is None and len(options) > 1:
+            raise ValueError(f"{location}: use within for {name!r} to select one navigation area: "
+                             + ", ".join(sorted(options)))
+        identity = scope_identity(parent)
+        if identity is None or identity[0] != "navigation" or identity[1] not in options:
+            return None
+        allowed_sets = options[identity[1]]
+        allowed = set.intersection(*(set(item) for item in allowed_sets)) if allowed_sets else {"button", "link"}
+        if not allowed:
+            raise ValueError(f"{location}: conflicting explicit roles for {name!r} within the same navigation area")
+        return next(iter(allowed)) if len(allowed) == 1 else "either"
+
     def require_scope_choice(value, declaration):
         options = declaration.get("container_options", [])
         if options:
@@ -294,6 +337,30 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
             if len(scope_owners(value.get("within"), containers)) != 1:
                 allowed = ", ".join(f'{declared_name(item)} ({item["id"]})' for item in containers)
                 raise ValueError(f"Select one declared container with within for {declaration['label']!r}: {allowed}")
+
+    def explicit_navigation(scenario_id):
+        scenario = resolve_source(raw, scenario_id)
+        clauses = scenario.get("steps") if isinstance(scenario, dict) else None
+        hints = {}
+        for index, clause in enumerate(clauses if isinstance(clauses, list) else []):
+            when = clause.get("When") if isinstance(clause, dict) else None
+            match = NAVIGATION_CLAUSE.fullmatch(when.strip()) if isinstance(when, str) else None
+            if not match:
+                continue
+            name = match["items"].rsplit(" then ", 1)[-1].strip(' "`“”')
+            area = match["area"].strip(' "`“”')
+            if area in navigation_areas:
+                hints.setdefault(name, {})[area] = f"{scenario_id}/steps/{index}/When"
+        return hints
+
+    def action_name(step):
+        if not isinstance(step, dict) or step.get("op") != "click" or not isinstance(step.get("target"), dict):
+            return None
+        target = step["target"]
+        declaration = referenced_declaration(target)
+        if declaration:
+            return declared_name(declaration) if declaration["role"] in {"link", "button"} else None
+        return target.get("name") if target.get("role") in ("link", "button") else None
 
     def source_exclusions(scenario_id, targeted_labels):
         """Read only explicit parent-scoped exclusions in the scenario's expected outcomes."""
@@ -520,6 +587,8 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
         assertions = 0
         targeted_labels = [label for step in steps if (label := exclusion_label(step)) is not None]
         exclusions = source_exclusions(scenario_id, targeted_labels)
+        navigation_hints = explicit_navigation(scenario_id)
+        actions = [action_name(step) for step in steps] if navigation_hints else []
         for index, step in enumerate(steps, 1):
             operation = step.get("op") if isinstance(step, dict) else None
             if not isinstance(operation, str) or operation not in ACTIONS:
@@ -555,7 +624,27 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
             elif step["op"] != "reload":
                 selector = step.get("target")
                 rid = case["requirement_id"]
+                name = action_name(step) if navigation_hints else None
+                if isinstance(name, str) and len(areas := navigation_hints.get(name, {})) == 1 and actions.count(name) == 1:
+                    area, scope_source = next(iter(areas.items()))
+                    declaration = referenced_declaration(selector) or {}
+                    scope = selector.get("within")
+                    if scope is None and (owner_id := declaration.get("container")):
+                        scope = {"declaration": owner_id}
+                    if scope is None:
+                        selector["within"] = {"role": "navigation", "name": area}
+                    elif not scope_owners(scope, navigation_areas[area]):
+                        raise ValueError(f"{scenario_id}, step {index}: {name!r} uses {area!r} in the scenario. "
+                                         "Supply that navigation area with within.")
+                if (operation == "expect" and isinstance(selector, dict) and "within" in selector
+                        and selector.get("role") == "generic" and isinstance(selector.get("name"), str)
+                        and (rid, selector["name"]) in named_amounts):
+                    selector["role"] = "region"
                 references = target(selector, variables, used, rid, location=f"step {index}: target")
+                if operation == "click" or (operation == "expect" and step.get("check") == "visible"):
+                    role = scoped_navigation(selector, f"{scenario_id}, step {index}")
+                    if role and _annotate_scope:
+                        step["navigation_role"] = role
                 if step["op"] == "click":
                     name = selector.get("name")
                     scope = scope_identity(selector.get("within"))

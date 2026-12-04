@@ -32,12 +32,24 @@ NAMED_RECORDS = re.compile(
 CONTAINER_ROLES = {"status", "alert", "dialog", "form", "navigation", "menu", "region", "group", "list", "listitem", "row"}
 NAVIGATION_ACTIONS = {"button", "link", "tab", "menuitem", "menuitemcheckbox", "menuitemradio"}
 UNANNOTATED_MENU_ITEM = r'(?:[A-Z][\w /&-]*|["“`][^"”`\n]+["”`])'
+PLAIN_UI_NAME = r'(?:["“`][^"”`\n]+["”`]|[A-Z][\w-]*(?: (?!and\b)[\w-]+){0,5})'
+UI_NAME_LIST = rf'{PLAIN_UI_NAME}(?:(?:,\s*(?:and\s+)?|\s+and\s+){PLAIN_UI_NAME})*'
+NAMED_REGION = re.compile(
+    rf'(?:^|[.;]\s+|\n)\s*(?P<name>{PLAIN_UI_NAME})\s+is a named region(?=[.;\n]|$)')
+NAMED_AMOUNTS = re.compile(rf'\bexposes? named (?P<names>{UI_NAME_LIST}) amounts(?=[.;\n]|$)')
+AMOUNT_REGION = re.compile(r'\b(?:per amount region|amounts? (?:are|is) named regions?)(?=[\s.,;]|$)', re.I)
+BARE_NAVIGATION_ACTIONS = re.compile(
+    rf'\s+(?:offers|provides)\s+(?P<names>{UI_NAME_LIST}?)(?: views| actions)?(?=[.;\n]|$)')
 NAVIGATION_LIST_START = re.compile(r"\s+offers\s+(?:" + UNANNOTATED_MENU_ITEM + r"\s*,\s*)*(?:and\s+)?")
 NAVIGATION_LIST_CONTINUATION = re.compile(
     r"(?:\s*,\s*(?:" + UNANNOTATED_MENU_ITEM + r"\s*,\s*)*(?:and\s+)?|\s+and\s+)")
 OWNED_CONTENT_LIST = re.compile(r",\s*with\s+its\s+(?:(?![.!?]\s)[^;!?\n])*", re.I)
 VIEW_UPDATE = re.compile(r"\s+updates to the (?:chosen|selected|active) view\b", re.I)
 NEXT_SENTENCE = re.compile(r"\s*(?:,\s*[^.!?\n]*)?\.\s*")
+
+
+def ui_names(text: str) -> list[str]:
+    return [name[0].strip(' "“”`') for name in re.finditer(PLAIN_UI_NAME, text)]
 
 
 def resolve_source(root: dict, source: str):
@@ -66,6 +78,9 @@ def ui_declarations(contracts: list[dict]) -> list[dict]:
     view_edges = {}
     table_columns = {}
     named_records = []
+    named_regions = []
+    named_amounts = []
+    amount_convention = None
 
     def strings(value, pointer):
         if isinstance(value, str):
@@ -84,6 +99,12 @@ def ui_declarations(contracts: list[dict]) -> list[dict]:
                 continue
             escaped = str(key).replace("~", "~0").replace("/", "~1")
             for text, pointer in strings(value, contract["source"] + "/" + escaped):
+                for match in NAMED_REGION.finditer(text):
+                    named_regions.append((contract["id"], match["name"].strip(' "“”`'), pointer, match[0].strip(" .;\n")))
+                if AMOUNT_REGION.search(text):
+                    amount_convention = amount_convention or pointer
+                for match in NAMED_AMOUNTS.finditer(text):
+                    named_amounts.extend((contract["id"], name, pointer, match[0]) for name in ui_names(match["names"]))
                 for match in TABLE_COLUMNS.finditer(text):
                     columns = tuple(label[1:-1] for label in re.findall(QUOTED_LABEL, match["columns"]))
                     table_columns.setdefault(match["table"][1:-1], {}).setdefault(columns, pointer)
@@ -108,6 +129,11 @@ def ui_declarations(contracts: list[dict]) -> list[dict]:
                             declaration["default_source"] = "website_defaults.feedback_names"
                         declarations.append(declaration)
                         identities[identity] = declaration
+                    if role == "navigation" and (items := BARE_NAVIGATION_ACTIONS.match(text, match.end())):
+                        actions = declaration.setdefault("navigation_actions", {})
+                        names = re.sub(r' (?:views|actions)$', '', items["names"])
+                        for name in ui_names(names):
+                            actions.setdefault(name, {"source": pointer, "evidence": text[match.start():items.end()]})
                     if role in {"region", "list"} and LINK_COLLECTION.match(text, match.end()):
                         declaration["destination_role"] = "link"
                     if role in {"button", "link"} and (equivalent := EQUIVALENT_ROLE.match(text, match.end())):
@@ -180,6 +206,20 @@ def ui_declarations(contracts: list[dict]) -> list[dict]:
         declarations.append(record)
         identities[identity] = record
         edges[record["id"]] = {owners[0]["id"]: {"container_source": pointer, "container_evidence": evidence}}
+    # Preserve the IDs of existing explicit declarations. Prose evidence can add a
+    # declaration, while an explicit incompatible role in its requirement takes precedence.
+    prose_regions = [(rid, name, pointer, evidence, None) for rid, name, pointer, evidence in named_regions]
+    if amount_convention:
+        prose_regions.extend((*item, amount_convention) for item in named_amounts)
+    for rid, label, pointer, evidence, convention in prose_regions:
+        if any(owner == rid and name == label for owner, _, name in identities):
+            continue
+        declaration = {"id": f"UI-{len(declarations)+1}", "requirement_id": rid, "source": pointer,
+                       "evidence": evidence, "role": "region", "label": label, "template": False}
+        if convention:
+            declaration["amount_region_source"] = convention
+        declarations.append(declaration)
+        identities[rid, "region", label] = declaration
     parents = {child: next(iter(candidates)) for child, candidates in edges.items() if len(candidates) == 1}
     for declaration in declarations:
         columns = table_columns.get(declaration["label"], {})

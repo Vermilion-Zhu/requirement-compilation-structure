@@ -5,7 +5,7 @@ type Target = { role?: string; name?: string; text?: string; declaration?: strin
   bindings?: Record<string, string>; record?: true | { column: string; value: string } | { text: string } };
 type Step = { op: string; target?: Target; value?: string | number | string[]; key?: string; url?: string; actor?: string;
   check?: string; items?: Target | Target[];
-  scope_source?: string;
+  scope_source?: string; navigation_role?: "button" | "link" | "either";
   unique_destination?: boolean;
   comparison?: "members" | "ordered" | "nondecreasing" | "nonincreasing" };
 type Declaration = { id: string; role: string; label: string; container?: string;
@@ -32,7 +32,8 @@ function declaredName(value: string, variables: Record<string, string>, bindings
 }
 
 async function locate(scope: Page | Locator, target: Target, variables: Record<string, string>,
-  declarations: Record<string, Declaration>, collection?: Target, requireUniqueRecord = true): Promise<Locator> {
+  declarations: Record<string, Declaration>, collection?: Target, requireUniqueRecord = true,
+  roles?: string[]): Promise<Locator> {
   const declaration = target.declaration ? declarations[target.declaration] : undefined;
   const explicitParent = target.within ? await locate(scope, target.within, variables, declarations, collection) : undefined;
   if (typeof target.record === "object" && "column" in target.record && explicitParent) {
@@ -58,7 +59,8 @@ async function locate(scope: Page | Locator, target: Target, variables: Record<s
         variables, target.bindings) : undefined;
   const byRole = (candidate: string) =>
     parent.getByRole(candidate as Parameters<Page["getByRole"]>[0], { name, exact: true });
-  let result = (declaration?.role_alternatives ?? []).reduce((current, alternate) => current.or(byRole(alternate)), byRole(role));
+  const [primary, ...alternates] = roles ?? [role, ...(declaration?.role_alternatives ?? [])];
+  let result = alternates.reduce((current, alternate) => current.or(byRole(alternate)), byRole(primary));
   const identityText = typeof target.record === "object" && "text" in target.record
     ? interpolate(target.record.text, variables) : undefined;
   if (identityText !== undefined) {
@@ -220,10 +222,10 @@ function pagePath(page: Page): string {
 }
 
 function describeStep(step: Step, index: number) {
-  const { op, target, check, key, items, comparison, actor, scope_source, url } = step;
+  const { op, target, check, key, items, comparison, actor, scope_source, navigation_role, url } = step;
   const expected = op === "expect" && !Array.isArray(step.value) ? step.value : undefined;
   const value = typeof expected === "string" ? expected.slice(0, 240) : expected;
-  return { number: index + 1, op, target, check, key, items, comparison, actor, scope_source, url, value };
+  return { number: index + 1, op, target, check, key, items, comparison, actor, scope_source, navigation_role, url, value };
 }
 
 async function executeStep(page: Page, step: Step, variables: Record<string, string>,
@@ -239,7 +241,15 @@ async function executeStep(page: Page, step: Step, variables: Record<string, str
   }
   const target = step.target!;
   const requireUniqueRecord = step.op !== "expect" || (step.check !== "hidden" && step.check !== "count");
-  const locator = await locate(page, target, variables, declarations, undefined, requireUniqueRecord);
+  const navigationRole = step.navigation_role;
+  const navigationRoles = ["link", "button"];
+  const locator = await locate(page, target, variables, declarations, undefined, requireUniqueRecord,
+    navigationRole === "either" ? navigationRoles : navigationRole ? [navigationRole] : undefined);
+  if (navigationRole) {
+    const action = navigationRole === "either" ? locator :
+      await locate(page, target, variables, declarations, undefined, requireUniqueRecord, navigationRoles);
+    await expect(action, "Expected one navigation action in the declared area").toHaveCount(1);
+  }
   const value = typeof step.value === "string" ? interpolate(step.value, variables) : step.value;
   switch (step.op) {
     case "click":

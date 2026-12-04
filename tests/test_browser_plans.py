@@ -16,6 +16,118 @@ from infrastructure.react_agent.verification import BrowserSuite, verification_f
 
 
 class BrowserPlans(unittest.TestCase):
+    def scoped_plan(self, text, steps):
+        (self.input / "requirements.yaml").write_text(yaml.safe_dump({"id": "R", "description": text}), encoding="utf8")
+        raw, contracts = compile_requirements(self.input)
+        case = {**self.plan()["cases"][0], "steps": [{"op": "goto", "url": "/"}, *steps]}
+        return raw, contracts, {"cases": [case]}
+
+    def test_named_regions_and_amount_roles_require_source_evidence(self):
+        text = ('Results panel is a named region. "Invoice details"(role=region) exposes named Unit fee '
+                'and Discount amounts. Use one numeric amount per amount region. The estimated tax is printed.')
+        step = {"op":"expect", "check":"visible", "target":{
+            "role":"generic", "name":"Unit fee", "within":{"role":"region","name":"Invoice details"}}}
+        raw, contracts, plan = self.scoped_plan(text, [step])
+        by_name = {d["label"]: d for d in contracts["ui_declarations"]}
+        self.assertEqual(by_name["Results panel"]["role"], "region")
+        self.assertEqual(by_name["Unit fee"]["role"], "region")
+        self.assertNotIn("Estimated tax", by_name)
+        result, = validate_plan(raw, contracts, plan)
+        self.assertEqual(result["steps"][1]["target"]["role"], "region")
+        raw, contracts, plan = self.scoped_plan(text.replace("Use one numeric amount per amount region.", ""), [step])
+        self.assertNotIn("Unit fee", {d["label"] for d in contracts["ui_declarations"]})
+        result, = validate_plan(raw, contracts, plan)
+        self.assertEqual(result["steps"][1]["target"]["role"], "generic")
+
+    def test_repeated_navigation_action_requires_scope_and_uses_roles_from_that_scope(self):
+        source = ('"Workspace navigation"(role=navigation) offers Reports and Tasks views. '
+                  '"Account navigation"(role=navigation) offers Reports and Billing views. '
+                  'Within "Account navigation"(role=navigation), "Reports"(role=button) opens reports.')
+        def expect(target):
+            return {"op":"expect", "check":"visible", "target":target}
+        target = {"role":"link", "name":"Reports"}
+        raw, contracts, plan = self.scoped_plan(source, [expect(target)])
+        with self.assertRaisesRegex(ValueError, "within.*Account navigation.*Workspace navigation"):
+            validate_plan(raw, contracts, plan)
+        plan["cases"][0]["steps"][1]["target"]["within"] = {"role":"navigation", "name":"Workspace navigation"}
+        case, = validate_plan(raw, contracts, plan, _annotate_scope=True)
+        self.assertEqual(case["steps"][1]["navigation_role"], "either")
+        plan["cases"][0]["steps"][1]["target"]["within"]["name"] = "Account navigation"
+        case, = validate_plan(raw, contracts, plan, _annotate_scope=True)
+        self.assertEqual(case["steps"][1]["navigation_role"], "button")
+
+    def test_source_navigation_action_preserves_explicit_scope(self):
+        requirement = {"id":"R", "description":'"Global navigation"(role=navigation) and "Other navigation"(role=navigation).',
+                       "scenarios":[{"steps":[{"Given":"A signed-out visitor starts at home.",
+                                              "When":"Open Catalog then New arrivals through Global navigation.",
+                                              "Then":"The heading is New arrivals."}]}]}
+        (self.input / "requirements.yaml").write_text(yaml.safe_dump(requirement), encoding="utf8")
+        raw, contracts = compile_requirements(self.input)
+        step = {"op":"click","target":{"role":"link","name":"New arrivals"}}
+        plan = {"cases":[{"requirement_id":"R","source":"requirements.yaml#/scenarios/0","title":"Visit",
+                         "steps":[{"op":"goto","url":"/"},step,
+                                  {"op":"expect","check":"visible","target":{"role":"heading","name":"New arrivals"}}]}]}
+        case, = validate_plan(raw, contracts, plan, _annotate_scope=True)
+        self.assertEqual(case["steps"][1]["target"]["within"], {"role":"navigation","name":"Global navigation"})
+        self.assertEqual(case["steps"][1]["scope_source"], "requirements.yaml#/scenarios/0/steps/0/When")
+        step["target"]["within"] = {"role":"navigation","name":"Other navigation"}
+        with self.assertRaisesRegex(ValueError, "Global navigation"):
+            validate_plan(raw, contracts, plan)
+
+    @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
+    def test_browser_distinguishes_duplicate_actions_and_real_amount_regions(self):
+        source = ('"Account navigation"(role=navigation) offers Reports and Billing views. '
+                  '"Workspace navigation"(role=navigation) offers Reports and Tasks views. '
+                  'Within "Account navigation"(role=navigation), "Reports"(role=button) opens reports. '
+                  '"Invoice details"(role=region) exposes named Unit fee and Discount amounts. '
+                  'Use one numeric amount per amount region.')
+        steps = [
+            {"op":"expect","check":"visible","target":{"role":"link","name":"Reports",
+                 "within":{"role":"navigation","name":"Account navigation"}}},
+            {"op":"expect","check":"visible","target":{"role":"generic","name":"Unit fee",
+                 "within":{"role":"region","name":"Invoice details"}}},
+        ]
+        _, _, plan = self.scoped_plan(source, steps)
+        cases = []
+        for name in ("good", "duplicate", "wrong-role", "plain-amount"):
+            cases.append({**plan["cases"][0], "title":name, "steps":[{"op":"goto","url":"/"+name}, *deepcopy(steps)]})
+        directory = self.root / "suite"
+        compile_plan(self.input, directory, {"cases":cases})
+        suite = BrowserSuite(directory, Path(os.environ["REACT_PLAYWRIGHT_CLI"]),
+                             channel=os.environ.get("REACT_BROWSER_CHANNEL"), max_failures=0)
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                button = "" if self.path == "/wrong-role" else "<button>Reports</button>"
+                link = '<a href="/">Reports</a>' if self.path in {"/wrong-role", "/duplicate"} else ""
+                amount_role = '' if self.path == "/plain-amount" else ' role="region"'
+                self.wfile.write((f'<nav aria-label="Account navigation">{button}{link}</nav>'
+                    '<nav aria-label="Workspace navigation"><a href="/">Reports</a></nav>'
+                    f'<section aria-label="Invoice details"><span{amount_role} aria-label="Unit fee">25</span>'
+                    '</section>').encode())
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                result = suite(f"http://127.0.0.1:{server.server_port}", self.root / "out", 160)
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+        self.assertEqual(result["kind"], "ASSERTION_FAILURE", result)
+        results = {case["title"]:case for case in result["cases"]}
+        self.assertEqual(results["R / good"]["status"], "PASSED")
+        for name, step in (("duplicate",2), ("wrong-role",2), ("plain-amount",3)):
+            row = results["R / " + name]
+            self.assertEqual(row["status"], "FAILED")
+            self.assertEqual(row["plan_failure"]["step"]["number"], step)
+
     def setUp(self):
         self.temporary = TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
