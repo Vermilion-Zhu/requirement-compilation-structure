@@ -9,7 +9,7 @@ type Step = { op: string; target?: Target; value?: string | number | string[]; k
   unique_destination?: boolean;
   comparison?: "members" | "ordered" | "nondecreasing" | "nonincreasing" };
 type Declaration = { id: string; role: string; label: string; container?: string;
-  default_accessible_name?: string; resolved_accessible_name?: string; role_alternatives?: string[] };
+  default_accessible_name?: string; resolved_accessible_name?: string; role_alternatives?: string[]; template?: boolean };
 export type CasePlan = { requirement_id: string; title: string; source: string; selection_tag: string;
   variables?: Record<string, { value: string; unique?: boolean }>; steps: Step[]; ui_checks?: string[] };
 
@@ -215,6 +215,31 @@ async function checkNumericOrder(items: Locator, ascending: boolean): Promise<vo
     .toMatchObject({ enoughAmounts: true, ordered: true });
 }
 
+async function findInvalidDeclaredRegion(page: Page, regionOnlyLabels: string[]): Promise<{ label: string; tag: string } | null> {
+  if (!regionOnlyLabels.length) return null;
+  return await page.evaluate(labels => {
+    const names = new Set(labels);
+    const isVisible = (element: Element) => {
+      if (element.closest('[aria-hidden="true"]')) return false;
+      const { width, height } = element.getBoundingClientRect();
+      if (width <= 0 || height <= 0) return false;
+      const style = getComputedStyle(element);
+      return style.visibility === "visible" && style.opacity !== "0";
+    };
+    const validRegions = new Set<string>();
+    for (const element of document.querySelectorAll('section[aria-label], [role="region"][aria-label]')) {
+      const label = element.getAttribute("aria-label")!.trim();
+      if (names.has(label) && isVisible(element)) validRegions.add(label);
+    }
+    for (const element of document.querySelectorAll(":is(div, span, p)[aria-label]:not([role])")) {
+      const label = element.getAttribute("aria-label")!.trim();
+      if (!names.has(label) || validRegions.has(label)) continue;
+      if (isVisible(element)) return { label, tag: element.localName };
+    }
+    return null;
+  }, regionOnlyLabels);
+}
+
 function pagePath(page: Page): string {
   const url = new URL(page.url());
   const hashRoute = url.hash.startsWith("#/") ? url.hash.split("?")[0] : "";
@@ -319,6 +344,16 @@ async function executeStep(page: Page, step: Step, variables: Record<string, str
 }
 
 export async function execute(page: Page, plan: CasePlan, declarations: Record<string, Declaration>, applicationURL?: string): Promise<void> {
+  const regionLabels = new Set<string>();
+  const otherLabels = new Set<string>();
+  for (const declaration of Object.values(declarations)) {
+    const label = (declaration.resolved_accessible_name ?? declaration.default_accessible_name ?? declaration.label).trim();
+    if (!label || declaration.template || /[{}]/.test(label)) continue;
+    (declaration.role === "region" ? regionLabels : otherLabels).add(label);
+  }
+  const regionOnlyLabels = [...regionLabels].filter(label => !otherLabels.has(label));
+  const checkedPaths = new Map<Page, Set<string>>();
+  let invalidRegion: { label: string; tag: string } | null = null;
   const variables = Object.fromEntries(Object.entries(plan.variables ?? {}).map(([key, item]) => {
     if (!item.unique) return [key, item.value];
     const identity = randomUUID();
@@ -339,6 +374,7 @@ export async function execute(page: Page, plan: CasePlan, declarations: Record<s
   const removeListeners: (() => void)[] = [];
   let currentStep = 0;
   function trackRoutes(actorPage: Page) {
+    checkedPaths.set(actorPage, new Set());
     let previous = pagePath(actorPage);
     const listener = (frame: Frame) => {
       if (frame !== actorPage.mainFrame()) return;
@@ -381,6 +417,14 @@ export async function execute(page: Page, plan: CasePlan, declarations: Record<s
           trackRoutes(actorPage);
         }
         await executeStep(actorPage, step, variables, declarations, applicationURL);
+        if (step.op === "expect" && regionOnlyLabels.length && !invalidRegion) {
+          const path = pagePath(actorPage);
+          const checked = checkedPaths.get(actorPage)!;
+          if (!checked.has(path)) {
+            invalidRegion = await findInvalidDeclaredRegion(actorPage, regionOnlyLabels);
+            checked.add(path);
+          }
+        }
         recent.set(activeActor, [...completed.slice(-3), location.step]);
         if (step.op === "reload" && location.page_path_before_step !== undefined) {
           reloads.set(activeActor, {
@@ -394,6 +438,18 @@ export async function execute(page: Page, plan: CasePlan, declarations: Record<s
         });
         throw error;
       }
+    }
+    for (const actorPage of actorPages.values()) {
+      if (invalidRegion) break;
+      const path = pagePath(actorPage);
+      const checked = checkedPaths.get(actorPage);
+      if (!checked?.has(path)) {
+        invalidRegion = await findInvalidDeclaredRegion(actorPage, regionOnlyLabels);
+        checked?.add(path);
+      }
+    }
+    if (invalidRegion) {
+      throw new Error(`Declared region "${invalidRegion.label}" appears on a visible <${invalidRegion.tag}> without a role. Add role="region" or use a <section> with aria-label.`);
     }
     annotations.splice(annotations.indexOf(diagnostic), 1);
   } finally {

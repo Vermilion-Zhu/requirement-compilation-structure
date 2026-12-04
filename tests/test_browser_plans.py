@@ -10,6 +10,7 @@ from threading import Thread
 import unittest
 import yaml
 
+from infrastructure.react_agent.prompt import INSTRUCTIONS
 from infrastructure.react_agent.requirements import compile_requirements, resolve_source
 from infrastructure.react_agent.test_plan import compile_plan, resolve_names, validate_plan
 from infrastructure.react_agent.verification import BrowserSuite, verification_feedback
@@ -55,6 +56,33 @@ class BrowserPlans(unittest.TestCase):
         plan["cases"][0]["steps"][1]["target"]["within"]["name"] = "Account navigation"
         case, = validate_plan(raw, contracts, plan, _annotate_scope=True)
         self.assertEqual(case["steps"][1]["navigation_role"], "button")
+
+    def test_named_navigation_actions_are_annotated_without_an_action_list(self):
+        source = ('"Main navigation"(role=navigation). '
+                  'Within "Main navigation"(role=navigation), "Sign out"(role=button) ends the session. '
+                  'The "Help"(role=button) parent action, for which an equivalent link is also permitted.')
+        navigation = {"role": "navigation", "name": "Main navigation"}
+        steps = [
+            {"op": "click", "target": {"role": "link", "name": "Profile", "within": navigation}},
+            {"op": "click", "target": {"role": "button", "name": "Sign out"}},
+            {"op": "expect", "check": "visible",
+             "target": {"role": "button", "name": "Help", "within": navigation}},
+            {"op": "expect", "check": "hidden",
+             "target": {"role": "link", "name": "Profile", "within": navigation}},
+        ]
+        raw, contracts, plan = self.scoped_plan(source, steps)
+        case, = validate_plan(raw, contracts, plan, _annotate_scope=True)
+        self.assertIn("declaration", case["steps"][2]["target"])
+        self.assertEqual([step.get("navigation_role") for step in case["steps"][1:]],
+                         ["link", "button", "either", None])
+
+    def test_website_defaults_and_prompt_explicitly_require_named_region_semantics(self):
+        defaults = self.contracts["website_defaults"]["landmark_names"]
+        self.assertIn("with aria-label do not expose the region role", defaults)
+        self.assertIn('role="region" or a section with aria-label', defaults)
+        for rule in ('role="region" or a section with aria-label', "owning named navigation, region, step or dialog",
+                     "at most one interactive control", "<button> or <a>", "native <select>", "max-height: 90vh"):
+            self.assertIn(rule, INSTRUCTIONS)
 
     def test_source_action_preserves_explicit_scope(self):
         desc = '"Global navigation"(role=navigation). Account overview is a named region.'
@@ -130,6 +158,52 @@ class BrowserPlans(unittest.TestCase):
             row = results["R / " + name]
             self.assertEqual(row["status"], "FAILED")
             self.assertEqual(row["plan_failure"]["step"]["number"], step)
+
+    @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
+    def test_browser_checks_elements_with_region_only_labels(self):
+        source = ('The "Subtotal"(role=region) displays the amount. '
+                  'The "Balance"(role=region) displays the balance. "Balance"(role=status) reports updates.')
+        markup = {
+            "bare": '<span aria-label="Subtotal">25</span>',
+            "section": '<section aria-label="Subtotal">25</section>',
+            "explicit": '<span role="region" aria-label="Subtotal">25</span>',
+            "shared": '<span aria-label="Balance">25</span>',
+        }
+        ready = {"op": "expect", "check": "visible", "target": {"role": "heading", "name": "Summary"}}
+        _, _, plan = self.scoped_plan(source, [ready])
+        cases = [{**plan["cases"][0], "title": name,
+                  "steps": [{"op": "goto", "url": "/" + name}, ready]} for name in markup]
+        directory = self.root / "suite"
+        compile_plan(self.input, directory, {"cases": cases})
+        suite = BrowserSuite(directory, Path(os.environ["REACT_PLAYWRIGHT_CLI"]),
+                             channel=os.environ.get("REACT_BROWSER_CHANNEL"), max_failures=0)
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(("<h1>Summary</h1>" + markup.get(self.path.lstrip("/"), "")).encode())
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                result = suite(f"http://127.0.0.1:{server.server_port}", self.root / "out", 160)
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+        self.assertEqual(result["kind"], "ASSERTION_FAILURE", result)
+        results = {case["title"]: case for case in result["cases"]}
+        bare = results["R / bare"]
+        self.assertEqual(bare["status"], "FAILED")
+        self.assertEqual(bare["plan_failure"]["step"]["number"], 2)
+        self.assertRegex(bare["errors"][0]["message"], r'Subtotal.*<span>.*role="region".*section')
+        for name in ("section", "explicit", "shared"):
+            self.assertEqual(results["R / " + name]["status"], "PASSED")
 
     def setUp(self):
         self.temporary = TemporaryDirectory()

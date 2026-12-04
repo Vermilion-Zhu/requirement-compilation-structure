@@ -9,6 +9,11 @@ Track implementation_ids in progress and compare their Given/When/Then outcomes 
 verifying. Report unresolved requirements in your finish summary.
 Apply website_defaults where the original contract is unspecified. Test feedback
 roles and accessible names separately from their visible text and child actions.
+Use explicit role="region" or a section with aria-label for every named region, never a bare div, span or p with aria-label.
+Nest controls, search and actions inside their owning named navigation, region, step or dialog.
+Render at most one interactive control (link or button) per action name within each navigation or region.
+Render clickable tags and chips as <button> or <a> elements, and declared dropdowns and comboboxes as native <select> unless a custom ARIA combobox is required.
+Keep modals and dialogs within the viewport using max-height: 90vh and overflow-y: auto or a scrollable body so Done, Save and Close remain clickable.
 Honor ui_declarations.container ownership. An action declared inside feedback belongs
 inside that feedback element, whose explicit label keeps its accessible name separate.
 Use ui_declarations.destination_role when first implementing a collection and reuse

@@ -289,6 +289,8 @@ def compile_requirements(directory: Path) -> tuple[dict, dict]:
                 "Explicit requirements for another name or an unnamed element take precedence.",
             "landmark_names": "A navigation, region or dialog identified by name uses that accessible name. "
                 "Its name alone does not require a separate visible heading or text node. "
+                'Generic div, span and p elements with aria-label do not expose the region role. '
+                'Every named region needs an explicit role="region" or a section with aria-label. '
                 "Explicit original role, name and visible-text requirements take precedence.",
         },
     }

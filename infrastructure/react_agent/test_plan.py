@@ -60,6 +60,8 @@ When the source opens a record, reloads, then opens its editor, verify the edito
 after that sequence.
 Apply website_defaults to properties the original source leaves unspecified, including action roles.
 After asynchronous submissions, assert the original success state before continuing navigation.
+Click the dialog's close or submit control and assert the dialog is hidden when the workflow closes it.
+Target declared named regions directly by role and name or declaration, without using loose ancestor text.
 Scope clicks on global navigation links to the primary navigation landmark, even on detail pages.
 When two named navigation areas offer the same action, use within to select the one
 in the scenario. Keep actions in a named region when the scenario places them there.
@@ -309,13 +311,13 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                 scope = {"declaration": parent}
         return matches
 
-    def scoped_navigation(selector, location):
+    def scoped_navigation(selector, rid, location):
         declaration = referenced_declaration(selector) or {}
         role = declaration.get("role", selector.get("role"))
         name = declared_name(declaration) if declaration else selector.get("name")
-        options = navigation_actions.get(name, {}) if isinstance(name, str) and role in {"link", "button"} else {}
-        if not options:
+        if role not in {"link", "button"} or not isinstance(name, str) or not name:
             return None
+        options = navigation_actions.get(name, {})
         parent = selector.get("within")
         if parent is None and (uid := declaration.get("container")):
             parent = {"declaration": uid}
@@ -323,13 +325,19 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
             raise ValueError(f"{location}: use within for {name!r} to select one navigation area: "
                              + ", ".join(sorted(options)))
         identity = scope_identity(parent)
-        if identity is None or identity[0] != "navigation" or identity[1] not in options:
+        if identity is None or identity[0] != "navigation" or not identity[1]:
             return None
-        allowed_sets = options[identity[1]]
-        allowed = set.intersection(*(set(item) for item in allowed_sets)) if allowed_sets else {"button", "link"}
-        if not allowed:
-            raise ValueError(f"{location}: conflicting explicit roles for {name!r} within the same navigation area")
-        return next(iter(allowed)) if len(allowed) == 1 else "either"
+        allowed_sets = options.get(identity[1])
+        if allowed_sets:
+            allowed = set.intersection(*(set(item) for item in allowed_sets))
+            if not allowed:
+                raise ValueError(f"{location}: conflicting explicit roles for {name!r} within the same navigation area")
+            return next(iter(allowed)) if len(allowed) == 1 else "either"
+        candidates = [declaration] if declaration else literals.get((rid, role, name), [])
+        if allowed_sets is not None or any({"link", "button"} <= {item["role"], *item.get("role_alternatives", [])}
+                                           for item in candidates):
+            return "either"
+        return role
 
     def require_scope_choice(value, declaration):
         options = declaration.get("container_options", [])
@@ -645,7 +653,7 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                     selector["role"] = "region"
                 references = target(selector, variables, used, rid, location=f"step {index}: target")
                 if operation == "click" or (operation == "expect" and step.get("check") == "visible"):
-                    role = scoped_navigation(selector, f"{scenario_id}, step {index}")
+                    role = scoped_navigation(selector, rid, f"{scenario_id}, step {index}")
                     if role and _annotate_scope:
                         step["navigation_role"] = role
                 if step["op"] == "click":
