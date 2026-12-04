@@ -85,7 +85,7 @@ class AcceptanceSchedule:
         if not 1 <= len(owners) <= 3:
             return None
         candidates = [key for key in passed_tags if key != tag and self.cases[key]["requirement_id"] in owners]
-        matched_ids = {d["id"] for d in matched}
+        matched_ids = {d["id"] for d in matched if d["requirement_id"] in owners}
         return next((key for key in candidates if matched_ids.intersection(self.cases[key].get("ui_checks", []))),
                     candidates[0] if candidates else None)
 

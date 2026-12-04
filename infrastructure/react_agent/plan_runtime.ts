@@ -345,16 +345,24 @@ async function executeStep(page: Page, step: Step, variables: Record<string, str
           await expect(locator).not.toContainText(value as string);
           break;
         case "value": {
-          await expect(locator).toBeVisible();
+          await expect(locator).toHaveCount(1);
           const usesCellValue = await locator.evaluate(element =>
             !(element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement ||
               element instanceof HTMLSelectElement) &&
             element.matches('[role="gridcell"],[role="cell"],td,th,[contenteditable="true"]'));
           if (usesCellValue) {
+            await expect(locator).toBeVisible();
             await expect.poll(() => locator.evaluate(element => {
-              const editor = element.querySelector<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(
+              const editors = element.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(
                 "input,textarea,select");
-              return editor?.value ?? (element.textContent ?? "").replace(/\s+/g, " ").trim();
+              for (const editor of editors) {
+                const { width, height } = editor.getBoundingClientRect();
+                const style = getComputedStyle(editor);
+                if (width > 0 && height > 0 && style.visibility === "visible" && style.opacity !== "0") {
+                  return editor.value;
+                }
+              }
+              return ((element as HTMLElement).innerText ?? element.textContent ?? "").replace(/\s+/g, " ").trim();
             })).toBe(value as string);
           } else {
             await expect(locator).toHaveValue(value as string);

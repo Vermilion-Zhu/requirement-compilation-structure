@@ -671,7 +671,7 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                             step["unique_destination"] = True
                 if step["op"] in {"click", "dblclick"}:
                     if "value" in step:
-                        raise ValueError(f"Put the element name in the target; {operation} does not accept value")
+                        raise ValueError(f"Put the element name in the {operation} target; {operation} does not accept value")
                     uninjected = (references & unique_names) - supplied_variables
                     if uninjected:
                         raise ValueError(f"{operation.capitalize()} uses a random identity before supplying it to the page: "
