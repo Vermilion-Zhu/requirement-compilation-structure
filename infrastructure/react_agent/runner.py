@@ -1,6 +1,7 @@
 """Run with python -m infrastructure.react_agent.runner INPUT -o APPLICATION."""
 
 import argparse
+import copy
 import difflib
 import itertools
 import math
@@ -31,6 +32,39 @@ from infrastructure.utils.processes import capture_process, npm_command, start_p
 
 DIAGNOSTIC_ROUND_LIMIT = 5
 LOCATED_FAILURE_ROUND_LIMIT = 2
+FRONTEND_FIXTURE_EMAIL = re.compile(r"""['"`][^'"`\s]{1,64}@example\.(?:com|org|net)['"`]""", re.I)
+
+
+def build_contract_audit(output: Path, contracts: dict, manifest: dict | None) -> dict:
+    """Surface uncovered requirements, unchecked UI declarations, and frontend fixture overrides."""
+    manifest = manifest if isinstance(manifest, dict) else {}
+    uncovered_reqs = sorted(manifest.get("uncovered_requirements") or [])
+    uncovered_scns = sorted(manifest.get("uncovered_scenarios") or [])[:16]
+    unchecked_ui = [
+        {"id": item["id"], "requirement_id": item["requirement_id"], "role": item["role"], "label": item["label"]}
+        for item in (manifest.get("unchecked_ui_declarations") or [])[:20]
+        if isinstance(item, dict) and all(k in item for k in ("id", "requirement_id", "role", "label"))
+    ]
+    hygiene_warnings = []
+    frontend_src = output / "frontend/src"
+    if frontend_src.is_dir():
+        for path in sorted(frontend_src.rglob("*")):
+            if not path.is_file() or path.suffix not in {".tsx", ".ts", ".jsx", ".js"}:
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if match := FRONTEND_FIXTURE_EMAIL.search(text):
+                rel = path.relative_to(output).as_posix()
+                hygiene_warnings.append(
+                    f"{rel}: hardcoded fixture literal {match.group(0)}; derive UI state generically from actual data."
+                )
+                if len(hygiene_warnings) >= 8:
+                    break
+    return {
+        "uncovered_requirements": uncovered_reqs,
+        "uncovered_scenarios": uncovered_scns,
+        "unchecked_ui_declarations": unchecked_ui,
+        "hygiene_warnings": hygiene_warnings,
+    }
 
 
 def touched_ui_labels(before_checkpoint: dict, after_checkpoint: dict, known_labels: set[str]) -> set[str]:
@@ -153,7 +187,10 @@ def startup_check(output: Path, timeout: float, *, acceptance=None, reuse_build=
         except subprocess.TimeoutExpired as error:
             return {"passed": False, "stage": "build", "error": str(error)}
         if build["returncode"]:
-            return {"passed": False, "stage": "build", "build": build["output"]}
+            output_text = build["output"]
+            if isinstance(output_text, str) and len(output_text) > 8000:
+                output_text = output_text[:3000] + "\n…[truncated]…\n" + output_text[-4500:]
+            return {"passed": False, "stage": "build", "build": output_text}
     remaining = timeout - (monotonic() - started)
     if remaining <= 0:
         return {"passed": False, "stage": "budget", "error": "Time budget exhausted after build"}
@@ -215,6 +252,8 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
     diagnostic_rounds = 0
     verified_source = None
     verified_cases = {}
+    verified_full_snapshot = None
+    contract_audit_done = False
     trial = None
     schedule = None
     if checker is None and isinstance(acceptance, BrowserSuite) and acceptance.selectable_cases:
@@ -466,7 +505,7 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
             if checking_trial:
                 last_trial = judge_trial(step, result)
             rejected = checking_trial and last_trial["outcome"] == "rolled_back"
-            schedule.observe(evidence, retain=not rejected)
+            schedule.observe(evidence, retain=not rejected, replay=replay)
             selection = {"mode": mode, **evidence.get("selection", {}), "deferred": len(schedule.deferred())}
             if exhaustive:
                 selection["exhaustive"] = True
@@ -626,8 +665,41 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                             status = "BUILD_AND_STARTUP_PASSED"
                             if evidence:
                                 status = "ACCEPTANCE_PASSED" if verified else "PARTIAL_ACCEPTANCE_PASSED"
-                            report.update(status=status,
-                                          behavior_verified=verified, summary=action.get("summary", ""))
+                            if schedule is not None and checker is None and evidence:
+                                current_build = workspace.build_snapshot()
+                                if current_build and current_build[1] is not None:
+                                    build_snapshot = current_build
+                                try:
+                                    verified_full_snapshot = {
+                                        "checkpoint": workspace.repair_checkpoint(),
+                                        "status": status,
+                                        "behavior_verified": verified,
+                                        "summary": action.get("summary", ""),
+                                        "requirements": copy.deepcopy(report["requirements"]),
+                                        "checks": result,
+                                    }
+                                except (OSError, ValueError):
+                                    verified_full_snapshot = None
+                                audit = build_contract_audit(output, contracts, manifest)
+                                has_gaps = bool(audit["uncovered_requirements"] or audit["hygiene_warnings"]
+                                                or (requirements_count >= 4 and audit["unchecked_ui_declarations"]))
+                                audit_budget_ok = (
+                                    (step + 2 <= hard_step_limit)
+                                    and (not math.isfinite(deadline) or (deadline - monotonic()) >= 240)
+                                )
+                                if (not contract_audit_done and verified_full_snapshot is not None
+                                        and has_gaps and audit_budget_ok):
+                                    contract_audit_done = True
+                                    result["contract_audit"] = audit
+                                    report["contract_audit"] = audit
+                                    record({"step": step, "contract_audit": audit})
+                                    print("[AUDIT] Full frozen suite passed; running one contract completeness check.", flush=True)
+                                else:
+                                    report.update(status=status, behavior_verified=verified,
+                                                  summary=action.get("summary", ""))
+                            else:
+                                report.update(status=status,
+                                              behavior_verified=verified, summary=action.get("summary", ""))
                     elif action.get("tool") == "image":
                         from infrastructure.shared.models.vision import VisualModel
                         image_path = workspace.path(action["path"])
@@ -686,6 +758,20 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                     model_feedback = feedback
                     if baseline_tag := result.get("reused_repair_baseline"):
                         model_feedback = verification_feedback(projection, only_failed_tag=baseline_tag)
+                    if contract_audit := result.get("contract_audit"):
+                        model_feedback = {
+                            **model_feedback,
+                            "passed": False,
+                            "status": "CONTRACT_AUDIT_REQUIRED",
+                            "contract_audit": contract_audit,
+                            "instruction": (
+                                "Frozen self-tests passed. Before finishing, audit your implementation against "
+                                "requirement_contracts: complete any uncovered_requirements, verify "
+                                "unchecked_ui_declarations (role, accessible name, and container ownership), "
+                                "resolve any hygiene_warnings, and confirm stateful workflows, validation alerts, "
+                                "and reload persistence. Then call verify once to finalize."
+                            ),
+                        }
                     observation = {**observation, "result": model_feedback}
                     failure = verification_failure_key(feedback) if schedule is None else None
                     if (schedule is not None and deferred and not schedule.active()
@@ -732,6 +818,21 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                 restore_trial()
             except (OSError, ValueError, RuntimeError):
                 pass
+        if (contract_audit_done and verified_full_snapshot is not None
+                and report["status"] not in {"ACCEPTANCE_PASSED", "PARTIAL_ACCEPTANCE_PASSED"}):
+            audit_status = report["status"]
+            report["contract_audit_stop_status"] = audit_status
+            try:
+                if workspace.repair_checkpoint() != verified_full_snapshot["checkpoint"]:
+                    workspace.restore_repair(verified_full_snapshot["checkpoint"])
+                    report["restored_verified_snapshot"] = True
+                # Only budget/stall exits can reuse the last passing verification status.
+                # Keep transport and verification errors visible even with a restored app.
+                if audit_status in {"TIME_LIMIT", "STEP_LIMIT", "VERIFICATION_STALLED"}:
+                    report.update({key: verified_full_snapshot[key] for key in
+                                   ("status", "behavior_verified", "summary", "requirements", "checks")})
+            except (OSError, ValueError, RuntimeError) as restore_error:
+                report["verified_snapshot_restore_error"] = str(restore_error)
         events = getattr(model, "transport_events", None)
         if isinstance(events, list):
             report["transport_retries"] = [*report.get("transport_retries", []), *events]

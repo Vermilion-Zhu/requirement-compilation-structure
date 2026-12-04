@@ -18,7 +18,8 @@ LINK_COLLECTION = re.compile(r"\s+with\s+(?:(?!(?:and|or|no|not|without)\b)[a-z-
                              r"links(?=\s*(?:[.;]|$)|\s+(?:ranked|sorted|ordered)\b)", re.I)
 QUOTED_LABEL = r'["“`][^"”`\n]+["”`]'
 TABLE_COLUMNS = re.compile(
-    rf"(?P<table>{QUOTED_LABEL})\s*(?:\(role=table\)|table)\s+with columns\s+"
+    rf"(?P<table>{QUOTED_LABEL})\s*(?:\(role=(?:table|grid|treegrid)\)|(?:table|grid|treegrid))?\s+"
+    rf"(?:with|exposes?|displays?|contains?|having)\s+(?:columns|column headers|headers)\s+"
     rf"(?P<columns>{QUOTED_LABEL}(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+){QUOTED_LABEL})*)",
     re.I,
 )
@@ -32,10 +33,14 @@ NAMED_RECORDS = re.compile(
 CONTAINER_ROLES = {"status", "alert", "dialog", "form", "navigation", "menu", "region", "group", "list", "listitem", "row"}
 NAVIGATION_ACTIONS = {"button", "link", "tab", "menuitem", "menuitemcheckbox", "menuitemradio"}
 UNANNOTATED_MENU_ITEM = r'(?:[A-Z][\w /&-]*|["“`][^"”`\n]+["”`])'
-PLAIN_UI_NAME = r'(?:["“`][^"”`\n]+["”`]|[A-Z][\w-]*(?: (?!and\b)[\w-]+){0,5})'
+UNQUOTED_STOPWORDS = (
+    r"(?:and|or|when|where|if|that|which|whose|is|are|has|have|must|can|may|should)\b"
+)
+REGION_DETERMINER = r"(?:Each|Every|Any|All|The|A|An|This|That|These|Those|When|If|Within|Inside|No)\b"
+PLAIN_UI_NAME = rf'(?:["“`][^"”`\n]+["”`]|[A-Z][\w-]*(?: (?!{UNQUOTED_STOPWORDS})[\w-]+){{0,4}})'
 UI_NAME_LIST = rf'{PLAIN_UI_NAME}(?:(?:,\s*(?:and\s+)?|\s+and\s+){PLAIN_UI_NAME})*'
 NAMED_REGION = re.compile(
-    rf'(?:^|[.;]\s+|\n)\s*(?P<name>{PLAIN_UI_NAME})\s+is a named region(?=[.;\n]|$)')
+    rf'(?:^|[.;]\s+|\n)\s*(?!(?:{REGION_DETERMINER})\s)(?P<name>{PLAIN_UI_NAME})\s+is a named region(?=[.;\n]|$)')
 NAMED_AMOUNTS = re.compile(rf'\bexposes? named (?P<names>{UI_NAME_LIST}) amounts(?=[.;\n]|$)')
 AMOUNT_REGION = re.compile(r'\b(?:per amount region|amounts? (?:are|is) named regions?)(?=[\s.,;]|$)', re.I)
 BARE_NAVIGATION_ACTIONS = re.compile(
@@ -223,7 +228,7 @@ def ui_declarations(contracts: list[dict]) -> list[dict]:
     parents = {child: next(iter(candidates)) for child, candidates in edges.items() if len(candidates) == 1}
     for declaration in declarations:
         columns = table_columns.get(declaration["label"], {})
-        if declaration["role"] == "table" and len(columns) == 1:
+        if declaration["role"] in {"table", "grid", "treegrid"} and len(columns) == 1:
             labels, source = next(iter(columns.items()))
             declaration.update(columns=list(labels), columns_source=source)
         child = declaration["id"]

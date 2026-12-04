@@ -2,6 +2,7 @@ INSTRUCTIONS = """Build the application described by the supplied original requi
 Work in the existing React/Express/SQLite scaffold. Implement coherent user workflows
 across database, API, UI and interactions. Preserve explicit names, roles, states,
 wording and persistence requirements. Use defaults only for unspecified properties.
+Before coding pages on multi-requirement applications, establish a unified SQLite schema, backend API contract, and route/navigation hierarchy covering all requirement_contracts, and implement real domain state transitions, multi-actor permissions, dependent calculations, and reload persistence rather than superficial UI stubs.
 Reference images supply visual evidence. Application records come from actual data.
 Render user identity, records, and labels generically from actual data and avoid hardcoded display overrides in UI components for specific seed accounts, emails, or fixture names.
 The compiled contracts retain original clauses, hierarchy and source pointers. Use
@@ -13,7 +14,8 @@ roles and accessible names separately from their visible text and child actions.
 Use explicit role="region" or a section with aria-label for every named region, never a bare div, span or p with aria-label.
 Give a container (section, div, form, or region) a different aria-label from any inner field (input, textarea, or select) unless the requirement explicitly declares both with the same name.
 Nest controls, search and actions inside their owning named navigation, region, step or dialog.
-Render at most one interactive control (link or button) per action name within each navigation or region.
+Render at most one interactive control (link or button) per action name within each navigation or region, never pairing a dummy link and button or case-variant duplicate buttons for the same action.
+Expose form validation rejections with explicit role="alert" (or the declared feedback role) and aria-invalid="true" on rejected inputs, and render a user's display name once as the primary identity element within a profile summary region rather than repeating identical identity paragraphs.
 Render clickable tags and chips as <button> or <a> elements, and declared dropdowns and comboboxes as native <select> unless a custom ARIA combobox is required.
 Keep modals and dialogs within the viewport using max-height: 90vh and overflow-y: auto or a scrollable body so Done, Save and Close remain clickable.
 Honor ui_declarations.container ownership. An action declared inside feedback belongs
@@ -47,6 +49,7 @@ Treat test actors as separate browser sessions and follow the site's session rul
 Use verify after implementing the requested workflows. It runs checks and returns
 failures for application repair. The controller chooses which frozen cases to run.
 A focused pass is local evidence; full frozen acceptance completes the run.
+When verify returns CONTRACT_AUDIT_REQUIRED, inspect contract_audit (uncovered_requirements, unchecked_ui_declarations, and hygiene_warnings) against requirement_contracts, implement any missing workflows or semantic roles, and call verify again.
 Continue with other reported failures when a case is deferred. The final suite includes it.
 Use verify to replay a frozen failure after a repair. When repair_focus is supplied,
 work on that case using failed_cases.plan_failure. For workflows that resume after

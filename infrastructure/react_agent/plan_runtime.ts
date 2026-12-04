@@ -262,6 +262,57 @@ async function findDomHygieneIssue(page: Page, labels: DomHygieneLabels): Promis
         }
       }
     }
+
+    const landmarkSelector = 'nav, [role="navigation"], header, [role="banner"], form, dialog, [role="dialog"]';
+    const scopeBoundarySelector = (
+      landmarkSelector + ', [role="list"], ul, ol, table, [role="table"], [role="grid"], [role="treegrid"], '
+      + 'article, [role="listitem"], li, tr, [role="row"]'
+    );
+    const actionSelector = 'a[href], [role="link"], button, input:is([type="button"], [type="submit"]), [role="button"]';
+    const isExposedAction = (element: Element) => {
+      if (element.closest('[aria-hidden="true"], [inert]')) return false;
+      // An empty named link can still participate in getByRole even with a zero-sized box.
+      return element.getClientRects().length > 0 && getComputedStyle(element).visibility === "visible";
+    };
+    const accessibleActionName = (element: Element): string => {
+      const labelledBy = element.getAttribute("aria-labelledby")?.trim();
+      if (labelledBy) {
+        const text = labelledBy.split(/\s+/).map(id => document.getElementById(id)?.textContent?.trim() ?? "")
+          .filter(Boolean).join(" ").replace(/\s+/g, " ").trim();
+        if (text) return text;
+      }
+      const ariaLabel = element.getAttribute("aria-label")?.trim();
+      if (ariaLabel) return ariaLabel.replace(/\s+/g, " ");
+      if (element instanceof HTMLInputElement) return element.value.replace(/\s+/g, " ").trim();
+      return (element.textContent ?? "").replace(/\s+/g, " ").trim();
+    };
+    for (const container of document.querySelectorAll(landmarkSelector)) {
+      if (!isVisible(container)) continue;
+      const rolesByName = new Map<string, Set<string>>();
+      const buttonCaseMap = new Map<string, string>();
+      const isFormOrDialog = container.matches('form, dialog, [role="dialog"]');
+      for (const action of container.querySelectorAll(actionSelector)) {
+        if (action.closest(scopeBoundarySelector) !== container || !isExposedAction(action)) continue;
+        const label = accessibleActionName(action);
+        if (!label) continue;
+        const explicitRole = action.getAttribute("role")?.trim().toLowerCase();
+        const kind = explicitRole === "link" || (!explicitRole && action.matches("a[href]")) ? "link" : "button";
+        const seenRoles = rolesByName.get(label) ?? new Set<string>();
+        seenRoles.add(kind);
+        rolesByName.set(label, seenRoles);
+        if (seenRoles.has("link") && seenRoles.has("button")) {
+          return `Container <${container.localName}> renders both a link and a button named "${label}". Keep one interactive control per action.`;
+        }
+        if (isFormOrDialog && kind === "button") {
+          const folded = label.toLowerCase();
+          const previous = buttonCaseMap.get(folded);
+          if (previous && previous !== label) {
+            return `Container <${container.localName}> renders duplicate buttons "${previous}" and "${label}" differing only by case.`;
+          }
+          buttonCaseMap.set(folded, label);
+        }
+      }
+    }
     return null;
   }, labels);
 }
@@ -279,6 +330,74 @@ function describeStep(step: Step, index: number) {
   return { number: index + 1, op, target, check, key, items, comparison, actor, scope_source, navigation_role, url, value };
 }
 
+async function fillGridOrControl(page: Page, locator: Locator, text: string): Promise<void> {
+  await expect(locator).toHaveCount(1);
+  const cellKind = await locator.evaluate(element => {
+    if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement ||
+        element instanceof HTMLSelectElement || (element as HTMLElement).isContentEditable) {
+      return "direct";
+    }
+    return element.matches('[role="gridcell"],[role="cell"],td,th') ? "cell" : "other";
+  });
+  if (cellKind !== "cell") {
+    await locator.fill(text);
+    return;
+  }
+  const innerSelector = 'input:not([type="hidden"]), textarea, [contenteditable="true"]';
+  const innerEditor = locator.locator(innerSelector).filter({ visible: true }).first();
+  if (await innerEditor.count() > 0) {
+    await innerEditor.fill(text);
+    return;
+  }
+  await locator.dblclick();
+  if (await locator.evaluate(el => (el as HTMLElement).isContentEditable)) {
+    await locator.fill(text);
+    return;
+  }
+  if (await innerEditor.count() > 0) {
+    await innerEditor.fill(text);
+    return;
+  }
+  const focusedEditor = page.locator(":focus").and(page.locator(innerSelector));
+  if (await focusedEditor.count() > 0) {
+    await focusedEditor.fill(text);
+    return;
+  }
+  await locator.click();
+  await page.keyboard.insertText(text);
+}
+
+async function pressGridOrControl(page: Page, locator: Locator, key: string): Promise<void> {
+  await expect(locator).toHaveCount(1);
+  const isCellWrapper = await locator.evaluate(element =>
+    !(element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement ||
+      element instanceof HTMLSelectElement || (element as HTMLElement).isContentEditable) &&
+    element.matches('[role="gridcell"],[role="cell"],td,th'));
+  if (isCellWrapper) {
+    const innerEditor = locator.locator('input:not([type="hidden"]), textarea, [contenteditable="true"]')
+      .filter({ visible: true }).first();
+    if (await innerEditor.count() > 0) {
+      await innerEditor.press(key);
+      return;
+    }
+    const activeInsideOrOverlay = await locator.evaluate(element => {
+      const active = document.activeElement;
+      if (!active) return false;
+      if (element.contains(active)) return true;
+      if (!active.matches('input:not([type="hidden"]), textarea, [contenteditable="true"]')) return false;
+      // A floating cell editor overlaps its cell; an unrelated focused field elsewhere does not qualify.
+      const cell = element.getBoundingClientRect();
+      const editor = active.getBoundingClientRect();
+      return editor.left < cell.right && editor.right > cell.left && editor.top < cell.bottom && editor.bottom > cell.top;
+    });
+    if (activeInsideOrOverlay) {
+      await page.keyboard.press(key);
+      return;
+    }
+  }
+  await locator.press(key);
+}
+
 async function executeStep(page: Page, step: Step, variables: Record<string, string>,
   declarations: Record<string, Declaration>, applicationURL?: string): Promise<void> {
   if (step.op === "goto") {
@@ -288,6 +407,23 @@ async function executeStep(page: Page, step: Step, variables: Record<string, str
   }
   if (step.op === "reload") {
     await page.reload();
+    return;
+  }
+  const value = typeof step.value === "string" ? interpolate(step.value, variables) : step.value;
+  if (step.op === "press" && !step.target) {
+    await page.keyboard.press(value as string);
+    return;
+  }
+  if (step.op === "expect" && step.check === "url") {
+    const expectedUrl = value as string;
+    const includeQuery = expectedUrl.includes("?");
+    const origin = new URL(applicationURL ?? page.url()).origin;
+    await expect.poll(() => {
+      const parsed = new URL(page.url());
+      if (parsed.origin !== origin) return `cross-origin: ${parsed.origin}${parsed.pathname}`;
+      const hash = parsed.hash.startsWith("#/") ? (includeQuery ? parsed.hash : parsed.hash.split("?")[0]) : "";
+      return parsed.pathname + (includeQuery ? parsed.search : "") + hash;
+    }).toBe(expectedUrl);
     return;
   }
   const target = step.target!;
@@ -301,7 +437,6 @@ async function executeStep(page: Page, step: Step, variables: Record<string, str
       await locate(page, target, variables, declarations, undefined, requireUniqueRecord, navigationRoles);
     await expect(action, "Expected one navigation action in the declared area").toHaveCount(1);
   }
-  const value = typeof step.value === "string" ? interpolate(step.value, variables) : step.value;
   switch (step.op) {
     case "click":
       if (step.unique_destination) {
@@ -312,8 +447,8 @@ async function executeStep(page: Page, step: Step, variables: Record<string, str
       break;
     case "dblclick": await locator.dblclick(); break;
     case "hover": await locator.hover(); break;
-    case "fill": await locator.fill(value as string); break;
-    case "press": await locator.press(value as string); break;
+    case "fill": await fillGridOrControl(page, locator, value as string); break;
+    case "press": await pressGridOrControl(page, locator, value as string); break;
     case "select_option": await locator.selectOption(value as string); break;
     case "check": await locator.check(); break;
     case "uncheck": await locator.uncheck(); break;

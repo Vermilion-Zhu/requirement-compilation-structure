@@ -94,6 +94,214 @@ class BrowserPlans(unittest.TestCase):
                 thread.join(timeout=5)
         self.assertEqual(result["kind"], "ACCEPTANCE_PASSED", result)
 
+    def test_blind_prose_determiners_and_multi_level_navigations_compile_without_false_rejections(self):
+        spec = {
+            "id": "ROOT",
+            "children": [
+                {
+                    "id": "REQ-REPO",
+                    "description": (
+                        'Each repository card is a named region. The sidebar panel is a named region. '
+                        '"The Archive" is a named region. '
+                        '"Repository navigation"(role=navigation) offers All, Issues, and Settings views. '
+                        'Within "Repository navigation"(role=navigation), "Issues"(role=link) opens issues. '
+                        'Within "Repository navigation"(role=navigation), "Issues"(role=button) may also switch tabs. '
+                        '"Pull requests"(role=grid) displays columns "Title" and "Author". '
+                        '"Cancel review"(role=dialog) with "Confirm"(role=button). '
+                        'Comment thread is a named region.'
+                    ),
+                    "scenarios": [{"id": "S1", "steps": [{"When": 'Click "Edit" in "Comment thread".'}]}],
+                },
+                {
+                    "id": "REQ-ORG",
+                    "description": '"Organization navigation"(role=navigation) offers Members and Settings views.',
+                    "scenarios": [{"id": "S2", "steps": [{"Then": "Settings opens."}]}],
+                },
+            ],
+        }
+        (self.input / "requirements.yaml").write_text(yaml.safe_dump(spec), encoding="utf-8")
+        raw, contracts = compile_requirements(self.input)
+        labels = {item["label"] for item in contracts["ui_declarations"]}
+        self.assertIn("The Archive", labels)
+        self.assertIn("Comment thread", labels)
+        self.assertNotIn("Each repository card", labels)
+        self.assertNotIn("The sidebar panel", labels)
+        grid = next(item for item in contracts["ui_declarations"] if item["label"] == "Pull requests")
+        self.assertEqual(grid["columns"], ["Title", "Author"])
+
+        plan = {"cases": [
+            {
+                "requirement_id": "REQ-REPO",
+                "title": "Repo actions and cross-batch My account link",
+                "source": "requirements.yaml#/children/0/scenarios/0",
+                "steps": [
+                    {"op": "goto", "url": "/"},
+                    {"op": "click", "target": {"role": "link", "name": "My account"}},
+                    {"op": "click", "target": {"role": "link", "name": "Settings"}},
+                    {"op": "click", "target": {"role": "link", "name": "Issues",
+                                               "within": {"role": "navigation", "name": "Repository navigation"}}},
+                    {"op": "click", "target": {"role": "button", "name": "Edit",
+                                               "within": {"role": "article", "record": {"text": "First comment"}}}},
+                    {"op": "click", "target": {"role": "button", "name": "Approve",
+                                               "within": {"within": {"declaration": grid["id"]},
+                                                          "record": {"column": "Title", "value": "Fix parser"}}}},
+                    {"op": "click", "target": {"role": "button", "name": "Confirm",
+                                               "within": {"role": "dialog", "name": "Cancel review"}}},
+                    {"op": "press", "value": "Escape"},
+                    {"op": "expect", "check": "url", "value": "/repos/demo"},
+                ],
+            },
+            {
+                "requirement_id": "REQ-ORG",
+                "title": "Org settings and cross-batch My account button",
+                "source": "requirements.yaml#/children/1/scenarios/0",
+                "steps": [
+                    {"op": "goto", "url": "/org"},
+                    {"op": "expect", "check": "visible", "target": {"role": "button", "name": "My account"}},
+                    {"op": "click", "target": {"role": "link", "name": "Settings"}},
+                    {"op": "expect", "check": "visible", "target": {"text": "Organization settings"}},
+                ],
+            },
+        ]}
+        directory = self.root / "blind-compile-suite"
+        compile_plan(self.input, directory, plan)
+        compiled_source = (directory / "acceptance.spec.ts").read_text(encoding="utf-8")
+        self.assertIn('"navigation_role": "either"', compiled_source)
+        cases = validate_plan(raw, contracts, plan, _annotate_scope=True)
+        self.assertEqual(cases[0]["steps"][3]["navigation_role"], "either")
+        self.assertEqual(cases[0]["steps"][4]["target"]["within"]["within"],
+                         {"role": "region", "name": "Comment thread"})
+
+        for bad_step in (
+            {"op": "press", "value": "   "},
+            {"op": "expect", "check": "url", "target": {"role": "heading", "name": "H"}, "value": "/ok"},
+            {"op": "expect", "check": "url", "value": "https://evil.example/path"},
+        ):
+            candidate = deepcopy(plan)
+            candidate["cases"][0]["steps"].append(bad_step)
+            with self.subTest(bad_step=bad_step), self.assertRaises(ValueError):
+                validate_plan(raw, contracts, candidate)
+
+    @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
+    def test_browser_gridcell_fill_press_url_and_duplicate_action_hygiene(self):
+        spec = {
+            "id": "ROOT",
+            "children": [
+                {"id": "R1", "description": "Spreadsheet and account entry."},
+                {"id": "R2", "description": "Account check from a second batch."},
+            ],
+        }
+        (self.input / "requirements.yaml").write_text(yaml.safe_dump(spec), encoding="utf-8")
+        cell = {"role": "gridcell", "name": "B2", "within": {"role": "grid", "name": "Sheet"}}
+        plan = {"cases": [
+            {
+                "requirement_id": "R1",
+                "title": "direct-cell-fill-and-url",
+                "source": "requirements.yaml#/children/0/description",
+                "steps": [
+                    {"op": "goto", "url": "/good"},
+                    {"op": "click", "target": {"role": "link", "name": "My account"}},
+                    {"op": "expect", "check": "url", "value": "/sheet?tab=main"},
+                    {"op": "fill", "target": cell, "value": "=10+20"},
+                    {"op": "press", "value": "Enter"},
+                    {"op": "expect", "check": "value", "target": cell, "value": "30"},
+                ],
+            },
+            {
+                "requirement_id": "R2",
+                "title": "cross-batch-button-role",
+                "source": "requirements.yaml#/children/1/description",
+                "steps": [
+                    {"op": "goto", "url": "/good"},
+                    {"op": "expect", "check": "visible", "target": {"role": "button", "name": "My account"}},
+                ],
+            },
+            {
+                "requirement_id": "R2",
+                "title": "twin-link-and-button-hygiene",
+                "source": "requirements.yaml#/children/1/description",
+                "steps": [
+                    {"op": "goto", "url": "/twin-nav"},
+                    {"op": "expect", "check": "visible", "target": {"role": "heading", "name": "Home"}},
+                ],
+            },
+            {
+                "requirement_id": "R2",
+                "title": "case-duplicate-submit-buttons",
+                "source": "requirements.yaml#/children/1/description",
+                "steps": [
+                    {"op": "goto", "url": "/case-buttons"},
+                    {"op": "expect", "check": "visible", "target": {"role": "heading", "name": "Recover"}},
+                ],
+            },
+        ]}
+        directory = self.root / "grid-hygiene-suite"
+        compile_plan(self.input, directory, plan)
+        suite = BrowserSuite(directory, Path(os.environ["REACT_PLAYWRIGHT_CLI"]),
+                             channel=os.environ.get("REACT_BROWSER_CHANNEL"), max_failures=0)
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                if self.path.startswith("/twin-nav"):
+                    body = ('<header><a href="#" aria-label="My account"></a>'
+                            '<button>My account</button></header><h1>Home</h1>')
+                elif self.path.startswith("/case-buttons"):
+                    body = '<form><button type="submit">Submit</button><button type="button">submit</button></form><h1>Recover</h1>'
+                else:
+                    body = """
+                        <header>
+                          <button id="acct">My account</button>
+                          <a href="#" style="display:none" aria-label="My account"></a>
+                          <a href="#" aria-hidden="true" aria-label="My account">Decorative shortcut</a>
+                        </header>
+                        <table role="grid" aria-label="Sheet"><tbody><tr>
+                          <td role="gridcell" aria-label="B2" id="b2">0</td>
+                        </tr></tbody></table>
+                        <script>
+                          document.getElementById("acct").onclick = () => {
+                            history.pushState(null, "", "/sheet?tab=main");
+                          };
+                          const cell = document.getElementById("b2");
+                          cell.addEventListener("dblclick", () => {
+                            const input = document.createElement("input");
+                            input.value = cell.textContent;
+                            cell.replaceChildren(input);
+                            input.focus();
+                            input.addEventListener("keydown", (e) => {
+                              if (e.key === "Enter") {
+                                cell.textContent = input.value === "=10+20" ? "30" : input.value;
+                              }
+                            });
+                          });
+                        </script>
+                    """
+                self.wfile.write(body.encode("utf-8"))
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                result = suite(f"http://127.0.0.1:{server.server_port}", self.root / "grid-hygiene-out", 300)
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+        self.assertIn("cases", result, result)
+        outcomes = {case["title"]: case for case in result["cases"]}
+        self.assertEqual(outcomes["R1 / direct-cell-fill-and-url"]["status"], "PASSED", outcomes["R1 / direct-cell-fill-and-url"])
+        self.assertEqual(outcomes["R2 / cross-batch-button-role"]["status"], "PASSED", outcomes["R2 / cross-batch-button-role"])
+        self.assertEqual(outcomes["R2 / twin-link-and-button-hygiene"]["status"], "FAILED")
+        self.assertIn('both a link and a button named "My account"',
+                      outcomes["R2 / twin-link-and-button-hygiene"]["errors"][0]["message"])
+        self.assertEqual(outcomes["R2 / case-duplicate-submit-buttons"]["status"], "FAILED")
+        self.assertIn('differing only by case',
+                      outcomes["R2 / case-duplicate-submit-buttons"]["errors"][0]["message"])
+
     def test_named_regions_and_amount_roles_require_source_evidence(self):
         text = ('Results panel is a named region. "Invoice details"(role=region) exposes named Unit fee '
                 'and Discount amounts. Use one numeric amount per amount region. The estimated tax is printed.')

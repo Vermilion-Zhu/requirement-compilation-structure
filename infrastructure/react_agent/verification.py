@@ -95,6 +95,28 @@ def record_failure_details(headline: str) -> dict | None:
     return details
 
 
+MAX_INLINE_FAILURES = 4
+MAX_CASE_ERROR_CHARS = 2400
+
+
+def compact_failed_case(case: dict) -> dict:
+    """Bound oversized Playwright locator dumps while keeping normal case errors intact."""
+    errors = case.get("errors")
+    if not isinstance(errors, list) or not any(
+            isinstance(err, dict) and len(err.get("message", "")) > MAX_CASE_ERROR_CHARS for err in errors):
+        return case
+    trimmed = []
+    for err in errors[:2]:
+        if not isinstance(err, dict) or not isinstance(err.get("message"), str):
+            trimmed.append(err)
+            continue
+        clean = re.sub(r"\x1b\[[0-9;]*m", "", err["message"])
+        if len(clean) > MAX_CASE_ERROR_CHARS:
+            clean = clean[:1600] + "\n…[truncated]…\n" + clean[-600:]
+        trimmed.append({key: (clean if key == "message" else val) for key, val in err.items() if key != "stack"})
+    return {**case, "errors": trimmed}
+
+
 def verification_feedback(result: dict, *, deferred_tags=(), only_failed_tag=None) -> dict:
     """Summarize case inventory while keeping failure evidence available inline."""
     feedback = {"passed": bool(result.get("passed"))}
@@ -146,7 +168,17 @@ def verification_feedback(result: dict, *, deferred_tags=(), only_failed_tag=Non
             feedback["failed_requirements"] = failed_requirements
     else:
         failures = [case for case in failures if case.get("selection_tag") == only_failed_tag]
-    feedback["failed_cases"] = failures
+    feedback["failed_cases"] = [compact_failed_case(case) for case in failures[:MAX_INLINE_FAILURES]]
+    if len(failures) > MAX_INLINE_FAILURES:
+        extra = failures[MAX_INLINE_FAILURES:]
+        feedback["other_failed_cases"] = [
+            {"title": item.get("title"),
+             **({"step": step_no}
+                if isinstance((step_no := ((item.get("plan_failure") or {}).get("step") or {}).get("number")), int)
+                else {})}
+            for item in extra[:12]
+        ]
+        feedback["omitted_failure_count"] = len(extra)
 
     if not failures:
         return feedback

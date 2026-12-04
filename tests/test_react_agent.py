@@ -1122,6 +1122,112 @@ description: 'Show "Saved"(role=status) with "Undo"(role=button).'
                 "message": "Error: Application did not start: Cannot find module backend.js"}}]}]}]}]}
         self.assertEqual(summarize(raw, 1)["kind"], "ASSERTION_FAILURE")
 
+    def test_mass_failure_feedback_caps_inline_cases_and_truncates_giant_locator_dumps(self):
+        giant = "\x1b[31mError: strict mode violation\x1b[39m\n" + ("Locator: .or(getByRole('region'))\n" * 160) + "at tail:1"
+        cases = [{
+            "file": "acceptance.spec.ts",
+            "title": f"REQ-{i} / Case {i}",
+            "selection_tag": f"@arc-{i:064x}",
+            "status": "FAILED",
+            "plan_failure": {"step": {"number": i + 1, "op": "click"}},
+            "errors": [{"message": giant if i == 0 else f"Missing item {i}", "stack": "long stack"}],
+        } for i in range(10)]
+        feedback = verification_feedback({"passed": False, "acceptance": {"kind": "ASSERTION_FAILURE", "cases": cases}})
+        self.assertEqual(len(feedback["failed_cases"]), 4)
+        self.assertEqual(feedback["omitted_failure_count"], 6)
+        self.assertEqual(len(feedback["other_failed_cases"]), 6)
+        self.assertEqual(feedback["other_failed_cases"][0], {"title": "REQ-4 / Case 4", "step": 5})
+        first_msg = feedback["failed_cases"][0]["errors"][0]["message"]
+        self.assertLessEqual(len(first_msg), 2500)
+        self.assertIn("strict mode violation", first_msg)
+        self.assertIn("at tail:1", first_msg)
+        self.assertNotIn("stack", feedback["failed_cases"][0]["errors"][0])
+
+    def test_contract_completeness_gate_audits_gaps_and_restores_verified_snapshot_on_regression(self):
+        (self.input / "requirements.yaml").write_text(
+            'id: ROOT\nchildren:\n- id: R1\n  description: \'Show "Header"(role=region) and "Export"(role=button).\'\n'
+            '- id: R2\n  description: Secondary workflow.\n',
+            encoding="utf-8",
+        )
+        directory = self.root / "acceptance"
+        plan = {"cases": [{"requirement_id": "R1", "title": "Header", "source": "requirements.yaml#/children/0/description",
+                           "steps": [{"op": "goto", "url": "/"},
+                                     {"op": "expect", "check": "visible", "target": {"declaration": "UI-1"}}]}]}
+        case, = compile_plan(self.input, directory, plan, require_coverage=False)["cases"]
+        cli = self.root / "node_modules/@playwright/test/cli.js"
+        cli.parent.mkdir(parents=True)
+        cli.write_text("// stub", encoding="utf-8")
+        suite = BrowserSuite(directory, cli)
+
+        passing = {"passed": True, "build": True, "health": True, "page": True,
+                   "acceptance": {"kind": "ACCEPTANCE_PASSED", "cases": [{**case, "status": "PASSED"}],
+                                  "requirements": {"R1": {"status": "PASSED"}}}}
+        failing = {"passed": False, "build": True, "health": True, "page": True,
+                   "acceptance": {"kind": "ASSERTION_FAILURE",
+                                  "cases": [{**case, "status": "FAILED", "errors": [{"message": "Broken header"}]}],
+                                  "requirements": {"R1": {"status": "FAILED"}}}}
+
+        with self.subTest("completes_audit_and_delivers_upgraded_app"):
+            self.output = self.root / "app_upgraded"
+            replies = [
+                {"actions": [{"tool": "write", "path": "frontend/src/App.tsx",
+                              "content": "export const u = 'seed@example.com';"},
+                             {"tool": "verify"}]},
+                {"actions": [{"tool": "write", "path": "frontend/src/App.tsx",
+                              "content": "export const clean = true;"},
+                             {"tool": "verify"}]},
+            ]
+            with patch("infrastructure.react_agent.runner.startup_check",
+                       side_effect=[copy.deepcopy(passing), copy.deepcopy(passing)]) as check:
+                model, report = self.run_agent(replies, acceptance=suite, max_steps=8)
+            self.assertEqual(check.call_count, 2)
+            obs = json.loads(model.requests[1][-1]["content"])["observations"][-1]["result"]
+            self.assertEqual(obs["status"], "CONTRACT_AUDIT_REQUIRED")
+            self.assertEqual(obs["contract_audit"]["uncovered_requirements"], ["R2"])
+            self.assertEqual(obs["contract_audit"]["unchecked_ui_declarations"][0]["label"], "Export")
+            self.assertTrue(obs["contract_audit"]["hygiene_warnings"])
+            self.assertEqual((self.output / "frontend/src/App.tsx").read_text(encoding="utf-8"),
+                             "export const clean = true;")
+            self.assertEqual(report["status"], "PARTIAL_ACCEPTANCE_PASSED")
+
+        with self.subTest("restores_verified_snapshot_if_audit_regresses_until_step_limit"):
+            self.output = self.root / "app_restored"
+            replies = [
+                {"actions": [{"tool": "write", "path": "frontend/src/App.tsx",
+                              "content": "export const good = 1;"},
+                             {"tool": "verify"}]},
+                {"actions": [{"tool": "write", "path": "frontend/src/App.tsx",
+                              "content": "export const broken = 2;"},
+                             {"tool": "verify"}]},
+                {"actions": [{"tool": "read", "path": "frontend/src/App.tsx"}]},
+            ]
+            with patch("infrastructure.react_agent.runner.startup_check",
+                       side_effect=[copy.deepcopy(passing), copy.deepcopy(failing)]):
+                _, report = self.run_agent(replies, acceptance=suite, max_steps=3)
+            self.assertTrue(report.get("restored_verified_snapshot"))
+            self.assertEqual((self.output / "frontend/src/App.tsx").read_text(encoding="utf-8"),
+                             "export const good = 1;")
+            self.assertEqual(report["status"], "PARTIAL_ACCEPTANCE_PASSED")
+
+        with self.subTest("restores_verified_application_after_model_error"):
+            self.output = self.root / "app_transport_error"
+            replies = [
+                {"actions": [{"tool": "write", "path": "frontend/src/App.tsx",
+                              "content": "export const good = 1;"},
+                             {"tool": "verify"}]},
+                {"actions": [{"tool": "write", "path": "frontend/src/App.tsx",
+                              "content": "export const broken = 2;"}]},
+                RuntimeError("model transport failed during audit"),
+            ]
+            with patch("infrastructure.react_agent.runner.startup_check", return_value=copy.deepcopy(passing)):
+                with self.assertRaisesRegex(RuntimeError, "model transport failed"):
+                    self.run_agent(replies, acceptance=suite, max_steps=8)
+            report = json.loads((self.output / ".arc/react-report.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["status"], "FAILED")
+            self.assertTrue(report["restored_verified_snapshot"])
+            self.assertEqual((self.output / "frontend/src/App.tsx").read_text(encoding="utf-8"),
+                             "export const good = 1;")
+
 
 if __name__ == "__main__":
     unittest.main()
