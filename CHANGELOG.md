@@ -1,5 +1,11 @@
 # Requirement Compilation Agent — 整合说明
 
+## Lite 10g 候选 · 2026-12-04
+
+- 基于 Lite 10f。扩展 `runner.py` 代理瞬时错误重试判定，覆盖 `model_proxy_error` + `proxy_error` 下包装的 HTTP/2 `stream error`、`PROTOCOL_ERROR`、`broken pipe`、`unexpected eof`、`connection closed`、`timeout` 等传输失败（仍不重试 `Malformed JSON` 等真实参数错误），修复 BookStack 10f 第 16 步零重试中止问题。
+- 在生成侧与网站默认契约中禁止容器（`section`/`div`/`form`/`region`）与内层表单控件复用同名 `aria-label`（避免 Playwright `getByLabel` strict-mode 冲突），并禁止在 UI 中按特定种子账号/邮箱硬编码显示名覆盖。
+- 扩展运行时 DOM 卫生检查（`findDomHygieneIssue`），在全显式步骤通过前同步拦截容器与内层表单控件重名冲突（保留显式双重声明豁免）。离线 171 项与 5 项实机 Edge 回归通过。
+
 ## Lite 10f 候选 · 2026-12-04
 
 - 基于 Lite 10d。扩展需求编译提取显式命名区域、具名金额区域及导航项声明，并在计划校验中保留原文显式作用域与导航角色。

@@ -710,7 +710,7 @@ wheels = [
 
 [[package]]
 name = "requirement-compilation-structure"
-version = "0.1.0a10.post5"
+version = "0.1.0a10.post6"
 source = { virtual = "." }
 dependencies = [
     { name = "httpx" },
