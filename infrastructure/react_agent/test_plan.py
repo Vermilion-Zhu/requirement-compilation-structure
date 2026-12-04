@@ -35,7 +35,7 @@ EXCLUSION_CLAUSES = tuple(re.compile(expression, re.I | re.M) for expression in 
     r"(?:^|[.;]\s+)\s*(?:within|inside)\s+(?P<owner>[^,;\r\n.!?]+?),\s*"
     r"(?P<child>[^;\r\n.!?]+?)\s+(?:does|do|must)\s+not\s+contain\b",
 ))
-NAVIGATION_CLAUSE = re.compile(
+SCOPED_ACTION_CLAUSE = re.compile(
     r"(?:Open|Click|Select|Choose|Activate) (?P<items>[^.;\n]+?) (?:in|through|from) (?P<area>[^.;\n]+)[.;]?",
     re.I)
 
@@ -62,7 +62,8 @@ Apply website_defaults to properties the original source leaves unspecified, inc
 After asynchronous submissions, assert the original success state before continuing navigation.
 Scope clicks on global navigation links to the primary navigation landmark, even on detail pages.
 When two named navigation areas offer the same action, use within to select the one
-in the scenario. Keep prose-declared named amount regions in the row or panel they belong to.
+in the scenario. Keep actions in a named region when the scenario places them there.
+Keep prose-declared named amount regions in the row or panel they belong to.
 If the source allows different pages after an action, return through the stated entry path
 and reach the common destination from there. Avoid a click available in only one allowed state.
 Start each case with goto using the original entry path.
@@ -253,15 +254,15 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
     declared_columns = {}
     record_collections = set()
     navigation_actions = {}
-    navigation_areas = {}
+    action_areas = {}
     named_amounts = set()
     for declaration in declarations.values():
         label = declared_name(declaration)
         if declaration.get("amount_region_source"):
             named_amounts.add((declaration["requirement_id"], label))
+        if declaration["role"] in CONTAINER_ROLES and not declaration.get("template"):
+            action_areas.setdefault(label, []).append(declaration)
         if declaration["role"] == "navigation":
-            if not declaration.get("template"):
-                navigation_areas.setdefault(label, []).append(declaration)
             for action in declaration.get("navigation_actions", {}):
                 navigation_actions.setdefault(action, {}).setdefault(label, set())
         allowed = {declaration["role"], *declaration.get("role_alternatives", [])}
@@ -338,18 +339,19 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                 allowed = ", ".join(f'{declared_name(item)} ({item["id"]})' for item in containers)
                 raise ValueError(f"Select one declared container with within for {declaration['label']!r}: {allowed}")
 
-    def explicit_navigation(scenario_id):
+    def explicit_action_scopes(scenario_id):
         scenario = resolve_source(raw, scenario_id)
         clauses = scenario.get("steps") if isinstance(scenario, dict) else None
         hints = {}
         for index, clause in enumerate(clauses if isinstance(clauses, list) else []):
             when = clause.get("When") if isinstance(clause, dict) else None
-            match = NAVIGATION_CLAUSE.fullmatch(when.strip()) if isinstance(when, str) else None
+            match = SCOPED_ACTION_CLAUSE.fullmatch(when.strip()) if isinstance(when, str) else None
             if not match:
                 continue
             name = match["items"].rsplit(" then ", 1)[-1].strip(' "`“”')
             area = match["area"].strip(' "`“”')
-            if area in navigation_areas:
+            candidate_roles = {d["role"] for d in action_areas.get(area, [])}
+            if len(candidate_roles) == 1:
                 hints.setdefault(name, {})[area] = f"{scenario_id}/steps/{index}/When"
         return hints
 
@@ -587,8 +589,8 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
         assertions = 0
         targeted_labels = [label for step in steps if (label := exclusion_label(step)) is not None]
         exclusions = source_exclusions(scenario_id, targeted_labels)
-        navigation_hints = explicit_navigation(scenario_id)
-        actions = [action_name(step) for step in steps] if navigation_hints else []
+        action_scopes = explicit_action_scopes(scenario_id)
+        actions = [action_name(step) for step in steps] if action_scopes else []
         for index, step in enumerate(steps, 1):
             operation = step.get("op") if isinstance(step, dict) else None
             if not isinstance(operation, str) or operation not in ACTIONS:
@@ -624,18 +626,19 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
             elif step["op"] != "reload":
                 selector = step.get("target")
                 rid = case["requirement_id"]
-                name = action_name(step) if navigation_hints else None
-                if isinstance(name, str) and len(areas := navigation_hints.get(name, {})) == 1 and actions.count(name) == 1:
+                name = action_name(step) if action_scopes else None
+                if isinstance(name, str) and len(areas := action_scopes.get(name, {})) == 1 and actions.count(name) == 1:
                     area, scope_source = next(iter(areas.items()))
+                    candidates = action_areas[area]
                     declaration = referenced_declaration(selector) or {}
                     scope = selector.get("within")
                     if scope is None and (owner_id := declaration.get("container")):
                         scope = {"declaration": owner_id}
                     if scope is None:
-                        selector["within"] = {"role": "navigation", "name": area}
-                    elif not scope_owners(scope, navigation_areas[area]):
+                        selector["within"] = {"role": candidates[0]["role"], "name": area}
+                    elif not scope_owners(scope, candidates):
                         raise ValueError(f"{scenario_id}, step {index}: {name!r} uses {area!r} in the scenario. "
-                                         "Supply that navigation area with within.")
+                                         "Supply that scope with within.")
                 if (operation == "expect" and isinstance(selector, dict) and "within" in selector
                         and selector.get("role") == "generic" and isinstance(selector.get("name"), str)
                         and (rid, selector["name"]) in named_amounts):

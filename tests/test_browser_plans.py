@@ -56,23 +56,26 @@ class BrowserPlans(unittest.TestCase):
         case, = validate_plan(raw, contracts, plan, _annotate_scope=True)
         self.assertEqual(case["steps"][1]["navigation_role"], "button")
 
-    def test_source_navigation_action_preserves_explicit_scope(self):
-        requirement = {"id":"R", "description":'"Global navigation"(role=navigation) and "Other navigation"(role=navigation).',
-                       "scenarios":[{"steps":[{"Given":"A signed-out visitor starts at home.",
-                                              "When":"Open Catalog then New arrivals through Global navigation.",
-                                              "Then":"The heading is New arrivals."}]}]}
-        (self.input / "requirements.yaml").write_text(yaml.safe_dump(requirement), encoding="utf8")
-        raw, contracts = compile_requirements(self.input)
-        step = {"op":"click","target":{"role":"link","name":"New arrivals"}}
-        plan = {"cases":[{"requirement_id":"R","source":"requirements.yaml#/scenarios/0","title":"Visit",
-                         "steps":[{"op":"goto","url":"/"},step,
-                                  {"op":"expect","check":"visible","target":{"role":"heading","name":"New arrivals"}}]}]}
-        case, = validate_plan(raw, contracts, plan, _annotate_scope=True)
-        self.assertEqual(case["steps"][1]["target"]["within"], {"role":"navigation","name":"Global navigation"})
-        self.assertEqual(case["steps"][1]["scope_source"], "requirements.yaml#/scenarios/0/steps/0/When")
-        step["target"]["within"] = {"role":"navigation","name":"Other navigation"}
-        with self.assertRaisesRegex(ValueError, "Global navigation"):
-            validate_plan(raw, contracts, plan)
+    def test_source_action_preserves_explicit_scope(self):
+        desc = '"Global navigation"(role=navigation). Account overview is a named region.'
+        for when, area in (
+            ("Open Catalog then New arrivals through Global navigation.", {"role":"navigation","name":"Global navigation"}),
+            ("Open New arrivals from Account overview.", {"role":"region","name":"Account overview"}),
+        ):
+            with self.subTest(when=when):
+                requirement = {"id":"R", "description":desc, "scenarios":[{"steps":[{"When":when}]}]}
+                (self.input / "requirements.yaml").write_text(yaml.safe_dump(requirement), encoding="utf8")
+                raw, contracts = compile_requirements(self.input)
+                step = {"op":"click","target":{"role":"link","name":"New arrivals"}}
+                plan = {"cases":[{"requirement_id":"R","source":"requirements.yaml#/scenarios/0","title":"Visit",
+                                 "steps":[{"op":"goto","url":"/"},step,
+                                          {"op":"expect","check":"visible","target":{"role":"heading","name":"New arrivals"}}]}]}
+                case, = validate_plan(raw, contracts, plan, _annotate_scope=True)
+                self.assertEqual(case["steps"][1]["target"]["within"], area)
+                self.assertEqual(case["steps"][1]["scope_source"], "requirements.yaml#/scenarios/0/steps/0/When")
+                step["target"]["within"] = {"role":"navigation","name":"Other navigation"}
+                with self.assertRaisesRegex(ValueError, area["name"]):
+                    validate_plan(raw, contracts, plan)
 
     @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
     def test_browser_distinguishes_duplicate_actions_and_real_amount_regions(self):
