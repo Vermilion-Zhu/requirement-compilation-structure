@@ -417,6 +417,9 @@ export async function execute(page: Page, plan: CasePlan, declarations: Record<s
           trackRoutes(actorPage);
         }
         await executeStep(actorPage, step, variables, declarations, applicationURL);
+        if (step.op !== "expect" && step.op !== "hover") {
+          checkedPaths.get(actorPage)?.clear();
+        }
         if (step.op === "expect" && regionOnlyLabels.length && !invalidRegion) {
           const path = pagePath(actorPage);
           const checked = checkedPaths.get(actorPage)!;

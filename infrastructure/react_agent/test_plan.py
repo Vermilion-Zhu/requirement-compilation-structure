@@ -334,8 +334,11 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                 raise ValueError(f"{location}: conflicting explicit roles for {name!r} within the same navigation area")
             return next(iter(allowed)) if len(allowed) == 1 else "either"
         candidates = [declaration] if declaration else literals.get((rid, role, name), [])
-        if allowed_sets is not None or any({"link", "button"} <= {item["role"], *item.get("role_alternatives", [])}
-                                           for item in candidates):
+        if candidates:
+            if any({"link", "button"} <= {item["role"], *item.get("role_alternatives", [])} for item in candidates):
+                return "either"
+            return role
+        if allowed_sets is not None:
             return "either"
         return role
 
