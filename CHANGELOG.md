@@ -1,5 +1,12 @@
 # Requirement Compilation Agent — 整合说明
 
+## Lite 11a 候选 · 2026-12-04
+
+- 基于 Lite 10g（含 10f 通用 ARIA/布局守卫及 10g 代理断流重试与容器/字段同名冲突拦截）。
+- 移植 `submission.py` 独立小批漏编恢复（每批最多 4 条、限额 6 次调用 / 180 秒，常规批次优先），避免 100 场景盲测及大型任务因单批缺口超过 3 条而静默丢弃验收。
+- 为网格/电子表格类任务补齐生成侧语义约定（`role="grid"`/`role="gridcell"` 坐标命名、非编辑态显示值与 `aria-selected`）及测试 DSL `dblclick` 原语；运行时 `check="value"` 在网格/单元格上自动读取可见内部编辑器值或渲染文本，不影响原生表单控件行为。
+- 新增基于补丁上下文（±6 行）的跨需求影响守卫（`impact_guard`），在原有 2 个保护名额内优先纳入补丁实际触及的其他需求已通过用例，遏制后期修复拆东墙补西墙。离线 176 项与 6 项实机 Edge 回归通过。
+
 ## Lite 10g 候选 · 2026-12-04
 
 - 基于 Lite 10f。扩展 `runner.py` 代理瞬时错误重试判定，覆盖 `model_proxy_error` + `proxy_error` 下包装的 HTTP/2 `stream error`、`PROTOCOL_ERROR`、`broken pipe`、`unexpected eof`、`connection closed`、`timeout` 等传输失败（仍不重试 `Malformed JSON` 等真实参数错误），修复 BookStack 10f 第 16 步零重试中止问题。
