@@ -614,6 +614,88 @@ class ReactAgentTests(unittest.TestCase):
         self.assertEqual([event["repair_attempt"]["round"] for event in events if "repair_attempt" in event],
                          list(range(1, 7)))
 
+    def test_diff_context_replaces_one_guard_and_rolls_back_cross_requirement_regression(self):
+        (self.input / "requirements.yaml").write_text("""id: ROOT
+children:
+- id: R
+  description: Open the editor and show its tools.
+- id: S
+  description: 'The "Shared panel"(role=region) shows the overview. Its accessible name is "Workspace summary".'
+""", encoding="utf-8")
+        _, contracts = compile_requirements(self.input)
+        panel = next(item for item in contracts["ui_declarations"] if item["label"] == "Shared panel")
+        editor_source = "requirements.yaml#/children/0/description"
+        panel_source = "requirements.yaml#/children/1/description"
+        plan = {"cases": [
+            {"requirement_id": rid, "title": title, "source": source,
+             "steps": [{"op": "goto", "url": "/"}, {"op": "expect", "check": "visible", "target": selector}]}
+            for rid, title, source, selector in [
+                ("R", "Editor", editor_source, {"text": "Editor"}),
+                ("R", "Toolbar", editor_source, {"text": "Toolbar"}),
+                ("R", "Sidebar", editor_source, {"text": "Sidebar"}),
+                ("S", "Overview", panel_source, {"declaration": panel["id"]}),
+            ]
+        ], "name_resolutions": {panel["id"]: {
+            "name": "Workspace summary", "source": panel_source,
+            "evidence": 'Its accessible name is "Workspace summary".',
+        }}}
+        directory = self.root / "acceptance"
+        target, first_guard, second_guard, impact = compile_plan(self.input, directory, plan)["cases"]
+        cli = self.root / "node_modules/@playwright/test/cli.js"
+        cli.parent.mkdir(parents=True)
+        cli.write_text("// stub", encoding="utf-8")
+        suite = BrowserSuite(directory, cli)
+        entry = self.output / "frontend/index.html"
+        baseline = '<section aria-label="Workspace summary">\n<p>Overview</p>\n</section>'
+        fixed = baseline + "\n<h1>Editor</h1>"
+        checks = []
+
+        def check(*_, selection=None, **options):
+            checks.append(selection)
+            content = entry.read_text(encoding="utf-8")
+            cases = []
+            required_text = {target["selection_tag"]: "Editor", impact["selection_tag"]: "Overview"}
+            for case in (target, first_guard, second_guard, impact):
+                if selection is not None and case["selection_tag"] not in selection:
+                    continue
+                if required_text.get(case["selection_tag"], "") not in content:
+                    cases.append({**case, "status": "FAILED", "errors": [{"message": "Required content missing"}],
+                                  "plan_failure": {"source": case["source"], "step": {"number": 2, "op": "expect"}}})
+                else:
+                    cases.append({**case, "status": "PASSED"})
+            requirements = {case["requirement_id"]: {"status": "PASSED"} for case in cases}
+            for case in cases:
+                if case["status"] == "FAILED":
+                    requirements[case["requirement_id"]]["status"] = "FAILED"
+            passed = all(case["status"] == "PASSED" for case in cases)
+            return {"passed": passed, "build": True, "health": True, "page": True,
+                    "acceptance": {"kind": "ACCEPTANCE_PASSED" if passed else "ASSERTION_FAILURE",
+                                   "cases": cases, "requirements": requirements}}
+
+        def edit(content):
+            return {"tool": "write", "path": "frontend/index.html", "content": content}
+
+        def replace(old, new):
+            return {"tool": "replace", "path": "frontend/index.html", "old": old, "new": new}
+
+        replies = [{"actions": [edit(baseline), {"tool": "verify"}]},
+                   {"actions": [replace("<p>Overview</p>", "<h1>Editor</h1>")]},
+                   {"actions": [replace(baseline, fixed)]}]
+        with patch("infrastructure.react_agent.runner.startup_check", side_effect=check):
+            _, report = self.run_agent(replies, acceptance=suite, max_steps=8)
+
+        selected = [case["selection_tag"] for case in (target, impact, first_guard)]
+        self.assertEqual(checks, [None, selected, selected, None])
+        rejected, accepted = report["repair_trials"]
+        self.assertEqual(rejected["outcome"], "rolled_back")
+        self.assertEqual(rejected["target_status"], "PASSED")
+        self.assertEqual(rejected["guards"], {impact["selection_tag"]: "FAILED",
+                                              first_guard["selection_tag"]: "PASSED"})
+        self.assertNotIn(second_guard["selection_tag"], rejected["guards"])
+        self.assertEqual(accepted["outcome"], "accepted")
+        self.assertEqual(entry.read_text(encoding="utf-8"), fixed)
+        self.assertTrue(report["behavior_verified"])
+
     def test_case_repair_keeps_only_evidence_backed_changes_and_restores_build(self):
         (self.input / "requirements.yaml").write_text("id: R\ndescription: Open the notes\n", encoding="utf-8")
         directory = self.root / "acceptance"

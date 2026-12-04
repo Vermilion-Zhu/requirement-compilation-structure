@@ -1,6 +1,7 @@
 """Run with python -m infrastructure.react_agent.runner INPUT -o APPLICATION."""
 
 import argparse
+import difflib
 import itertools
 import math
 from openai import APIConnectionError
@@ -15,7 +16,7 @@ from urllib.request import ProxyHandler, build_opener
 from uuid import uuid4
 from hashlib import sha256
 
-from infrastructure.react_agent.acceptance_schedule import AcceptanceSchedule
+from infrastructure.react_agent.acceptance_schedule import AcceptanceSchedule, UI_LABEL_FIELDS
 from infrastructure.react_agent.prompt import INSTRUCTIONS
 from infrastructure.react_agent.provenance import fingerprint as framework_fingerprint
 from infrastructure.react_agent.requirements import compile_requirements
@@ -30,6 +31,26 @@ from infrastructure.utils.processes import capture_process, npm_command, start_p
 
 DIAGNOSTIC_ROUND_LIMIT = 5
 LOCATED_FAILURE_ROUND_LIMIT = 2
+
+
+def touched_ui_labels(before_checkpoint: dict, after_checkpoint: dict, known_labels: set[str]) -> set[str]:
+    """Find declared labels in changed frontend lines and their surrounding context."""
+    hunks = []
+    for path in before_checkpoint.keys() | after_checkpoint.keys():
+        if path.suffix not in {".tsx", ".ts", ".jsx", ".js", ".html"} or "dist" in path.parts:
+            continue
+        before = before_checkpoint.get(path, (None, None))[1]
+        after = after_checkpoint.get(path, (None, None))[1]
+        if before == after:
+            continue
+        diff = difflib.unified_diff(
+            (before or b"").decode("utf-8", errors="replace").splitlines(),
+            (after or b"").decode("utf-8", errors="replace").splitlines(), n=6,
+        )
+        hunks.extend(line[1:] for line in itertools.islice(diff, 2, None) if not line.startswith("@@"))
+    hunk_text = "\n".join(hunks)
+    return {label for label in known_labels
+            if re.search(r"(?<![A-Za-z0-9_])" + re.escape(label) + r"(?![A-Za-z0-9_])", hunk_text)}
 
 
 def proxy_wrapped_connection_reset(error: Exception) -> bool:
@@ -200,11 +221,19 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
         schedule = AcceptanceSchedule(acceptance.selectable_cases)
     manifest = getattr(acceptance, "manifest", None)
     uncovered_requirements = set()
+    resolved_names = {}
     if isinstance(manifest, dict):
         fingerprint = "requirement_sha256" if manifest.get("requirement_sha256") else "source_sha256"
         if manifest.get(fingerprint) and manifest[fingerprint] != contracts[fingerprint]:
             raise ValueError("Acceptance suite was compiled for different requirements")
         uncovered_requirements.update(manifest.get("uncovered_requirements") or [])
+        resolved_names = manifest.get("resolved_accessible_names", {})
+    impact_declarations = [
+        {**item, "resolved_accessible_name": resolved_names[item["id"]]} if item["id"] in resolved_names else item
+        for item in contracts["ui_declarations"]
+    ]
+    known_labels = {label for item in impact_declarations if not item.get("template")
+                    for field in UI_LABEL_FIELDS if (label := item.get(field))}
     session_path = output / ".arc/react-session.json"
     session = None
     if resume:
@@ -301,7 +330,7 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
         except (OSError, ValueError) as error:
             print(f"[REPAIR] Checkpoint unavailable: {error}", flush=True)
             return None
-        return {"tag": tag, "guards": guards, "baseline": result, "failure": location,
+        return {"tag": tag, "guards": guards, "passed_tags": passed_tags, "baseline": result, "failure": location,
                 "source": verified_source, "checkpoint": checkpoint, "revision": workspace.revision}
 
     def restore_trial():
@@ -413,6 +442,13 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
         while True:
             checking_trial = (trial is not None and not trial.get("settled")
                               and workspace.implementation_fingerprint() != trial["source"])
+            if checking_trial and not trial.get("impact_checked"):
+                trial["impact_checked"] = True
+                if known_labels:
+                    touched = touched_ui_labels(trial["checkpoint"], workspace.repair_checkpoint(), known_labels)
+                    key = schedule.impact_guard(trial["tag"], touched, trial["passed_tags"], impact_declarations)
+                    if key is not None and key not in trial["guards"]:
+                        trial["guards"] = [key, *trial["guards"][:1]]
             mode, tags = (("targeted", [trial["tag"], *trial["guards"]]) if checking_trial else
                           schedule.choose() if step < hard_step_limit else ("full", None))
             replay = not checking_trial and mode == "targeted" and failed_case in tags

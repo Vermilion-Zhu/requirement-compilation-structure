@@ -1,5 +1,8 @@
 """Schedule frozen cases with a cumulative repair budget per case."""
 
+UI_LABEL_FIELDS = ("label", "resolved_accessible_name", "default_accessible_name")
+
+
 class AcceptanceSchedule:
     batch_size = 12
     repair_limit = 6
@@ -72,6 +75,19 @@ class AcceptanceSchedule:
                     guards.append(key)
                     owners.remove(owner)
         return list(dict.fromkeys([*guards, *peers]))[:2]
+
+    def impact_guard(self, tag: str, touched_labels: set[str], passed_tags: list[str],
+                     declarations: list[dict]) -> str | None:
+        """Select a passing case for another owner whose declared UI appears in the repair diff."""
+        matched = [d for d in declarations if not d.get("template")
+                   and any(d.get(field) in touched_labels for field in UI_LABEL_FIELDS)]
+        owners = {d["requirement_id"] for d in matched} - {self.cases[tag]["requirement_id"]}
+        if not 1 <= len(owners) <= 3:
+            return None
+        candidates = [key for key in passed_tags if key != tag and self.cases[key]["requirement_id"] in owners]
+        matched_ids = {d["id"] for d in matched}
+        return next((key for key in candidates if matched_ids.intersection(self.cases[key].get("ui_checks", []))),
+                    candidates[0] if candidates else None)
 
     def observe(self, evidence: dict, *, retain=True) -> None:
         if evidence.get("kind") not in {"ACCEPTANCE_PASSED", "ASSERTION_FAILURE"}:

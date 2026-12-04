@@ -24,6 +24,7 @@ collection, render one destination control in the declared scope. Keep other act
 the source. When alternative roles are allowed, choose one. In a named table with
 declared columns, expose each record's identity in its own cell and keep its controls
 in that row across workflows. Apply sort order within the specified collection.
+For grid or spreadsheet workspaces, expose role="grid" and role="gridcell" with coordinate accessible names (such as A1), render computed display text in cells when not editing, and support selection (aria-selected) plus typing or double-clicking to edit.
 Match removal to the requested collection and preserve access through other required views.
 Connect each documented filter mode to its data field, and compare results using
 records that match one mode but not the other.

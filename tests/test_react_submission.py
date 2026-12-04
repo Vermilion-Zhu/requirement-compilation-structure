@@ -158,7 +158,45 @@ class ReactSubmissionTests(unittest.TestCase):
         self.assertEqual(report["uncovered_scenarios"], [])
         self.assertTrue(report["behavior_verified"])
 
-    def test_optional_recovery_timeout_does_not_skip_later_batches(self):
+    def test_recovery_splits_large_remainders_across_batches(self):
+        requirement = {"id": "R", "description": "Show Hello", "scenarios": [
+            {"name": f"Visit {index}", "steps": [{"When": "Open", "Then": "Hello"}]}
+            for index in range(16)
+        ]}
+        (self.input / "requirements.yaml").write_text(json.dumps(requirement), encoding="utf-8")
+        _, contracts = compile_requirements(self.input)
+        scenario_ids = list(contracts["scenario_sources"])
+        batches = [{**contracts, "scenario_sources": dict.fromkeys(chunk, "R")}
+                   for chunk in (scenario_ids[:8], scenario_ids[8:])]
+        calls = []
+
+        def generate(messages, timeout, **kwargs):
+            batch = json.loads(messages[0]["content"])
+            extra = json.loads(messages[1]["content"]) if len(messages) > 1 else {}
+            calls.append(extra)
+            wanted = extra.get("missing_scenarios", list(batch["scenario_sources"]))
+            if not extra:
+                wanted = wanted[:1]
+            elif extra["instruction"].startswith("Return cases only"):
+                wanted = []
+            else:
+                self.assertLessEqual(timeout, 75)
+                self.assertLessEqual(len(wanted), 4)
+            return {"cases": [{**self.plan["cases"][0], "source": source, "title": source}
+                              for source in wanted]}, {}
+
+        self.tests.generate.side_effect = generate
+        with (patch("infrastructure.react_agent.submission.partition_contracts", return_value=batches),
+              patch("infrastructure.react_agent.submission.BrowserSuite.collect", return_value={"passed": True})):
+            report = self.compile(checker=lambda *_: {"passed": True, "acceptance": {
+                "passed": True, "requirements": {"R": {"status": "PASSED"}}}})
+        self.assertEqual(report["uncovered_scenarios"], [])
+        self.assertEqual(len(calls), 8)
+        self.assertEqual([bool(call) for call in calls[:4]], [False, True, False, True])
+        self.assertEqual([len(call["missing_scenarios"]) for call in calls[4:]], [4, 3, 4, 3])
+        self.assertTrue(report["behavior_verified"])
+
+    def test_optional_recovery_timeout_preserves_later_batch(self):
         first, missing = self.write_two_scenarios()
         path = self.input / "requirements.yaml"
         requirement = json.loads(path.read_text(encoding="utf-8"))
@@ -167,7 +205,7 @@ class ReactSubmissionTests(unittest.TestCase):
         later = {**first, "title": "Later batch", "source": "requirements.yaml#/scenarios/2"}
         self.tests.generate.side_effect = [
             ({"cases": [first]}, {}), ({"cases": []}, {}),
-            APITimeoutError(request=Mock()), ({"cases": [later]}, {}),
+            ({"cases": [later]}, {}), APITimeoutError(request=Mock()),
         ]
         _, contracts = compile_requirements(self.input)
         sources = contracts["scenario_sources"]
@@ -180,8 +218,8 @@ class ReactSubmissionTests(unittest.TestCase):
         self.assertEqual(self.tests.generate.call_count, 4)
         self.assertEqual(report["uncovered_scenarios"], [missing["source"]])
         attempts = report["test_generation"]["attempts"]
-        self.assertTrue(attempts[2]["recovery"])
-        self.assertIn("transport_error", attempts[2])
+        self.assertTrue(attempts[3]["recovery"])
+        self.assertIn("transport_error", attempts[3])
         self.assertNotIn("stop_reason", report["test_generation"])
         self.assertFalse(report["behavior_verified"])
 

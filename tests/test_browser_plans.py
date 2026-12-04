@@ -23,6 +23,77 @@ class BrowserPlans(unittest.TestCase):
         case = {**self.plan()["cases"][0], "steps": [{"op": "goto", "url": "/"}, *steps]}
         return raw, contracts, {"cases": [case]}
 
+    def grid_edit_plan(self):
+        cell = {"role": "gridcell", "name": "A1", "within": {"role": "grid", "name": "Sheet"}}
+        return self.scoped_plan("Double-click A1 to edit its formula. Display the computed value outside the editor.", [
+            {"op": "expect", "check": "value", "target": cell, "value": "Total 2"},
+            {"op": "dblclick", "target": cell},
+            {"op": "expect", "check": "value", "target": cell, "value": "=1+1"},
+            {"op": "fill", "target": {"role": "textbox", "name": "Formula", "within": cell}, "value": "=2+2"},
+            {"op": "expect", "check": "value", "target": cell, "value": "=2+2"},
+        ])
+
+    def test_grid_plan_accepts_dblclick_and_cell_values(self):
+        raw, contracts, plan = self.grid_edit_plan()
+        case, = validate_plan(raw, contracts, plan)
+        self.assertEqual([step["op"] for step in case["steps"]],
+                         ["goto", "expect", "dblclick", "expect", "fill", "expect"])
+        self.assertTrue(all(step["target"]["role"] == "gridcell"
+                            for step in case["steps"] if step.get("check") == "value"))
+
+        step = plan["cases"][0]["steps"][2]
+        step["value"] = "A1"
+        with self.assertRaisesRegex(ValueError, "dblclick does not accept value"):
+            validate_plan(raw, contracts, plan)
+
+        del step["value"]
+        plan["cases"][0]["variables"] = {"coordinate": {"value": "A1", "unique": True}}
+        step["target"] = {**step["target"], "name": "${coordinate}"}
+        with self.assertRaisesRegex(ValueError, "before supplying it to the page"):
+            validate_plan(raw, contracts, plan)
+
+    @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
+    def test_browser_double_clicks_gridcell_and_reads_display_or_editor_value(self):
+        _, _, plan = self.grid_edit_plan()
+        directory = self.root / "suite"
+        compile_plan(self.input, directory, plan)
+        suite = BrowserSuite(directory, Path(os.environ["REACT_PLAYWRIGHT_CLI"]),
+                             channel=os.environ.get("REACT_BROWSER_CHANNEL"))
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b"""
+                    <div role="grid" aria-label="Sheet"><div role="row">
+                      <div role="gridcell" aria-label="A1" id="cell"> Total     2 </div>
+                    </div></div>
+                    <script>
+                      const cell = document.querySelector("#cell");
+                      cell.addEventListener("dblclick", () => {
+                        const editor = document.createElement("input");
+                        editor.setAttribute("aria-label", "Formula");
+                        editor.value = "=1+1";
+                        cell.replaceChildren(editor);
+                        editor.focus();
+                      });
+                    </script>
+                """)
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                result = suite(f"http://127.0.0.1:{server.server_port}", self.root / "out", 60)
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+        self.assertEqual(result["kind"], "ACCEPTANCE_PASSED", result)
+
     def test_named_regions_and_amount_roles_require_source_evidence(self):
         text = ('Results panel is a named region. "Invoice details"(role=region) exposes named Unit fee '
                 'and Discount amounts. Use one numeric amount per amount region. The estimated tax is printed.')

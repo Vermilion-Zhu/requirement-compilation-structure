@@ -12,7 +12,7 @@ from infrastructure.react_agent.provenance import fingerprint
 from infrastructure.utils.files import save_json, save_text
 
 
-ACTIONS = {"click", "hover", "fill", "press", "select_option", "check", "uncheck", "expect", "goto", "reload"}
+ACTIONS = {"click", "dblclick", "hover", "fill", "press", "select_option", "check", "uncheck", "expect", "goto", "reload"}
 ASSERTIONS = {"visible", "hidden", "count", "text", "contains_text", "not_contains_text", "value", "attribute",
               "accessible_name", "checked", "record_keys", "relative_order", "numeric_order"}
 # getByRole's public role union in the pinned Playwright 1.55.0 driver.
@@ -115,8 +115,8 @@ Each target can bind the same declaration to a different object's variable.
 If an explicit original clause overrides a declaration's default accessible name,
 provide name_resolutions={"UI-id":{"name":"...","source":"requirements.yaml#/...",
 "evidence":"exact original naming clause"}}. An explicitly unnamed element uses name="".
-Actions are click, hover, fill (value), press (value), select_option (value), check, uncheck.
-A click uses its target only. Put its actual label in target, never in a value field.
+Actions are click, dblclick, hover, fill (value), press (value), select_option (value), check, uncheck.
+A click or dblclick uses its target only. Put its actual label in target, never in a value field.
 For a record from the given initial state, use its fixed name. A unique name must
 refer to a record already created earlier in that case.
 Assertions use op=expect, check=visible|hidden|count|text|contains_text|not_contains_text|value|attribute|accessible_name|checked|record_keys.
@@ -129,7 +129,7 @@ and "ordered" for an explicit sort. Check the order after each sort action.
 Example: {"op":"expect","check":"record_keys","target":{"role":"table"},
 "key":"Reference","comparison":"ordered","value":["Order A","Order B"]}.
 Text/value/name assertions use value. Use text for rendered status outputs and value
-for form fields. Count uses a nonnegative integer value.
+for form fields and grid cells. Count uses a nonnegative integer value.
 For authored multiline content, keep the full value with line breaks in one text or contains_text check.
 Attribute assertions additionally use key, such as aria-pressed, with a string value.
 Use checked with a boolean value for checkbox and radio selection.
@@ -669,11 +669,12 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                         selector["role"] = "link"
                         if _annotate_scope:
                             step["unique_destination"] = True
+                if step["op"] in {"click", "dblclick"}:
                     if "value" in step:
-                        raise ValueError("Put the element name in the click target; click does not accept value")
+                        raise ValueError(f"Put the element name in the target; {operation} does not accept value")
                     uninjected = (references & unique_names) - supplied_variables
                     if uninjected:
-                        raise ValueError("Click uses a random identity before supplying it to the page: "
+                        raise ValueError(f"{operation.capitalize()} uses a random identity before supplying it to the page: "
                                          + ", ".join(sorted(uninjected))
                                          + ". Use the exact name for a seeded record or create the record first.")
             if step["op"] in {"fill", "press", "select_option"}:
@@ -875,6 +876,8 @@ def compile_plan(requirements: Path, output: Path, plan: dict, *, require_covera
                          "file": "acceptance.spec.ts", "title": case["requirement_id"] + " / " + case["title"],
                          "selection_tag": case["selection_tag"],
                          "ui_checks": case["ui_checks"], "step_count": len(case["steps"])} for case in cases],
+              "resolved_accessible_names": {uid: item["resolved_accessible_name"] for uid, item in declarations.items()
+                                            if "resolved_accessible_name" in item},
               "uncovered_scenarios": missing,
               "uncovered_requirements": sorted({scenario_sources[source] for source in missing}), "files": {}}
     used = {uid for case in cases for uid in case["ui_checks"]}

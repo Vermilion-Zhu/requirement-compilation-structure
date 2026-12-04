@@ -26,6 +26,34 @@ class AcceptanceScheduleTests(unittest.TestCase):
         self.assertEqual(schedule.repair_guards("payment", {}, passed, declarations), ["login", "landing"])
         self.assertEqual(schedule.repair_guards("payment", step, passed[:2], declarations), passed[:2])
 
+    def test_impact_guard_prefers_cases_checking_the_touched_declaration(self):
+        schedule = AcceptanceSchedule([
+            {"selection_tag": key, "requirement_id": owner, "ui_checks": checks}
+            for key, owner, checks in [
+                ("target", "repair", ["own"]), ("fallback", "summary", []),
+                ("preferred", "summary", ["panel"]), ("later", "summary", ["panel"]),
+                ("template", "template-owner", ["item"]),
+            ]
+        ])
+        declarations = [
+            {"id": "own", "requirement_id": "repair", "label": "Editor"},
+            {"id": "panel", "requirement_id": "summary", "label": "Summary", "default_accessible_name": "Overview",
+             "resolved_accessible_name": "Activity"},
+            {"id": "item", "requirement_id": "template-owner", "label": "Item {name}", "template": True},
+        ]
+        passed = ["target", "template", "fallback", "preferred", "later"]
+        for panel_name in ("Summary", "Overview", "Activity"):
+            with self.subTest(panel_name=panel_name):
+                touched = {"Editor", "Item {name}", panel_name}
+                self.assertEqual(schedule.impact_guard("target", touched, passed, declarations), "preferred")
+                self.assertEqual(schedule.impact_guard("target", touched, passed[:3], declarations), "fallback")
+        self.assertIsNone(schedule.impact_guard("target", {"Editor", "Item {name}"}, passed, declarations))
+
+        declarations.extend({"id": f"shared-{i}", "requirement_id": f"owner-{i}", "label": "Summary"}
+                            for i in range(3))
+        self.assertEqual(schedule.impact_guard("target", {"Summary"}, passed, declarations[:-1]), "preferred")
+        self.assertIsNone(schedule.impact_guard("target", {"Summary"}, passed, declarations))
+
     def test_case_budget_survives_changes_in_the_failing_step(self):
         schedule = self.make_schedule(15)
         tag = "@arc-case0"

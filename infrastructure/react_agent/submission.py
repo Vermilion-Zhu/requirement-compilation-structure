@@ -19,6 +19,12 @@ from infrastructure.utils.files import save_json
 from infrastructure.utils.presentation.model_io import model_display
 
 
+RECOVERY_CHUNK_SIZE = 4
+RECOVERY_CALL_LIMIT = 6
+RECOVERY_TIME_LIMIT = 180
+RECOVERY_REQUEST_TIMEOUT = 75
+
+
 def partition_contracts(contracts: dict, scenario_limit=12) -> list[dict]:
     """Bound requested output while retaining complete prerequisite and UI context."""
     sources = contracts["scenario_sources"]
@@ -105,64 +111,80 @@ def compile_application(requirements: Path, output: Path, *, playwright_cli: Pat
         before = monotonic()
         batches = partition_contracts(contracts)
         test_deadline = deadline - min(120, time_budget / 3) if time_budget is not None else deadline
-        report["test_generation"] = {"attempts": [], "batches": len(batches),
+        generation = report["test_generation"] = {"attempts": [], "batches": len(batches),
             "model": {key: getattr(test_model, key, None) for key in ("name", "reasoning")}}
         plan = {"cases": [], "name_resolutions": {}}
         covered = set()
-        recovered_once = False
+
+        def request_cases(index, batch, initial, missing, errors, attempt, remaining, *, recovery=False):
+            messages = [initial]
+            if errors is not None:
+                instruction = ("Compile only these remaining scenarios from their source. Rebuild the invalid "
+                               "steps with supported operations and scoped targets. Keep each original outcome."
+                               if recovery else
+                               "Return cases only for missing_scenarios. Earlier valid cases have been retained.")
+                messages.append({"role": "user", "content": json.dumps({
+                    "missing_scenarios": list(missing), "validation_error": errors, "instruction": instruction,
+                }, ensure_ascii=False)})
+            record = {"batch": index, "attempt": attempt}
+            if recovery:
+                record.update(recovery=True, requested_scenarios=list(missing))
+            generation["attempts"].append(record)
+            try:
+                with model_display(f"Test batch {index}/{len(batches)} attempt {attempt}", detailed=model_log):
+                    proposal, usage = test_model.generate(messages, remaining, instructions=PLAN_INSTRUCTIONS)
+            except APIError as error:
+                record.update(transport_error=str(error), missing_scenarios=list(missing))
+                if not recovery:
+                    generation["stop_reason"] = "MODEL_TRANSPORT_ERROR"
+                return missing, errors
+            except ValueError as error:
+                errors = [str(error)]
+            else:
+                record["usage"] = usage
+                prefix = "" if len(batches) == 1 else f"batch-{index}-"
+                save_json(evidence / f"test-proposal-{prefix}{attempt}.json", proposal)
+                errors = accept_cases(raw, {**batch, "scenario_sources": missing}, proposal, plan)
+            covered.update(case["scenario_id"] for case in plan["cases"])
+            missing = {source: rid for source, rid in missing.items() if source not in covered}
+            if errors:
+                record["validation_error"] = "\n".join(errors)
+            if missing:
+                record["missing_scenarios"] = list(missing)
+            return missing, errors
+
+        recovery_queue = []
         for index, batch in enumerate(batches, 1):
             missing = batch["scenario_sources"]
-            messages = [{"role": "user", "content": json.dumps(batch, ensure_ascii=False)}]
-            for attempt in range(1, 4):
-                remaining = test_deadline-monotonic()
+            initial = {"role": "user", "content": json.dumps(batch, ensure_ascii=False)}
+            errors = None
+            for attempt in (1, 2):
+                remaining = test_deadline - monotonic()
                 if remaining <= 0:
-                    report["test_generation"]["stop_reason"] = "IMPLEMENTATION_TIME_RESERVED"
+                    generation["stop_reason"] = "IMPLEMENTATION_TIME_RESERVED"
                     break
-                record = {"batch": index, "attempt": attempt}
-                if attempt == 3:
-                    if recovered_once or not covered or len(missing) > 3:
-                        break
-                    recovered_once = True
-                    record["recovery"] = True
-                    remaining = min(remaining, 75)
-                    messages = [messages[0], {"role": "user", "content": json.dumps({
-                        "missing_scenarios": list(missing),
-                        "validation_error": errors,
-                        "instruction": "Compile only these remaining scenarios from their source. Rebuild the invalid "
-                                       "steps with supported operations and scoped targets. Keep each original outcome.",
-                    }, ensure_ascii=False)}]
-                report["test_generation"]["attempts"].append(record)
-                try:
-                    with model_display(f"Test batch {index}/{len(batches)} attempt {attempt}", detailed=model_log):
-                        proposal, usage = test_model.generate(messages, remaining, instructions=PLAN_INSTRUCTIONS)
-                except APIError as error:
-                    record["transport_error"] = str(error)
-                    record["missing_scenarios"] = list(missing)
-                    if not record.get("recovery"):
-                        report["test_generation"]["stop_reason"] = "MODEL_TRANSPORT_ERROR"
+                missing, errors = request_cases(index, batch, initial, missing, errors, attempt, remaining)
+                if not missing or "stop_reason" in generation:
                     break
-                except ValueError as error:
-                    errors = [str(error)]
-                else:
-                    record["usage"] = usage
-                    prefix = "" if len(batches) == 1 else f"batch-{index}-"
-                    save_json(evidence / f"test-proposal-{prefix}{attempt}.json", proposal)
-                    errors = accept_cases(raw, {**batch, "scenario_sources": missing}, proposal, plan)
-                covered = {case["scenario_id"] for case in plan["cases"]}
-                missing = {source: rid for source, rid in missing.items() if source not in covered}
-                if errors:
-                    record["validation_error"] = "\n".join(errors)
-                if not missing:
-                    break
-                record["missing_scenarios"] = list(missing)
-                messages = [messages[0], {"role": "user", "content": json.dumps({
-                    "missing_scenarios": list(missing),
-                    "validation_error": errors,
-                    "instruction": "Return cases only for missing_scenarios. Earlier valid cases have been retained.",
-                }, ensure_ascii=False)}]
-            if "stop_reason" in report["test_generation"]:
+            if "stop_reason" in generation:
                 break
-        report["test_generation"]["elapsed_seconds"] = monotonic()-before
+            missing_items = list(missing.items())
+            for offset in range(0, len(missing_items), RECOVERY_CHUNK_SIZE):
+                chunk = dict(missing_items[offset:offset + RECOVERY_CHUNK_SIZE])
+                recovery_queue.append((index, batch, initial, chunk, errors, 3 + offset // RECOVERY_CHUNK_SIZE))
+
+        if recovery_queue and "stop_reason" not in generation:
+            # Give each ordinary batch a chance before spending the optional recovery budget.
+            collection_reserve = min(30, time_budget / 10) if time_budget is not None else 0
+            recovery_deadline = min(test_deadline - collection_reserve, monotonic() + RECOVERY_TIME_LIMIT)
+            for calls, (index, batch, initial, missing, errors, attempt) in enumerate(recovery_queue):
+                remaining = recovery_deadline - monotonic()
+                if calls >= RECOVERY_CALL_LIMIT or remaining <= 0:
+                    generation["recovery_stop_reason"] = "CALL_LIMIT" if calls >= RECOVERY_CALL_LIMIT else "TIME_LIMIT"
+                    break
+                request_cases(index, batch, initial, missing, errors, attempt,
+                              min(remaining, RECOVERY_REQUEST_TIMEOUT), recovery=True)
+        generation["elapsed_seconds"] = monotonic() - before
         report["uncovered_scenarios"] = sorted(contracts["scenario_sources"].keys() - covered)
         report["uncovered_requirements"] = sorted({
             contracts["scenario_sources"][source] for source in report["uncovered_scenarios"]})

@@ -310,6 +310,7 @@ async function executeStep(page: Page, step: Step, variables: Record<string, str
       }
       await locator.click();
       break;
+    case "dblclick": await locator.dblclick(); break;
     case "hover": await locator.hover(); break;
     case "fill": await locator.fill(value as string); break;
     case "press": await locator.press(value as string); break;
@@ -343,7 +344,23 @@ async function executeStep(page: Page, step: Step, variables: Record<string, str
           if (step.scope_source) await expect(locator).toHaveCount(1);
           await expect(locator).not.toContainText(value as string);
           break;
-        case "value": await expect(locator).toHaveValue(value as string); break;
+        case "value": {
+          await expect(locator).toBeVisible();
+          const usesCellValue = await locator.evaluate(element =>
+            !(element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement ||
+              element instanceof HTMLSelectElement) &&
+            element.matches('[role="gridcell"],[role="cell"],td,th,[contenteditable="true"]'));
+          if (usesCellValue) {
+            await expect.poll(() => locator.evaluate(element => {
+              const editor = element.querySelector<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(
+                "input,textarea,select");
+              return editor?.value ?? (element.textContent ?? "").replace(/\s+/g, " ").trim();
+            })).toBe(value as string);
+          } else {
+            await expect(locator).toHaveValue(value as string);
+          }
+          break;
+        }
         case "checked": await expect(locator).toBeChecked({ checked: value as boolean }); break;
         case "record_keys": {
           const keys = (step.value as string[]).map(key => interpolate(key, variables).replace(/\s+/g, " ").trim());
