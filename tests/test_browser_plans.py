@@ -84,6 +84,13 @@ class BrowserPlans(unittest.TestCase):
                      "at most one interactive control", "<button> or <a>", "native <select>", "max-height: 90vh"):
             self.assertIn(rule, INSTRUCTIONS)
 
+    def test_website_defaults_and_prompt_require_distinct_container_and_field_labels(self):
+        rule = ("Give a container (section, div, form, or region) a different aria-label from any "
+                "inner field (input, textarea, or select) unless the requirement explicitly "
+                "declares both with the same name.")
+        self.assertIn(rule, self.contracts["website_defaults"]["landmark_names"])
+        self.assertIn(rule, INSTRUCTIONS)
+
     def test_source_action_preserves_explicit_scope(self):
         desc = '"Global navigation"(role=navigation). Account overview is a named region.'
         for when, area in (
@@ -204,6 +211,48 @@ class BrowserPlans(unittest.TestCase):
         self.assertRegex(bare["errors"][0]["message"], r'Subtotal.*<span>.*role="region".*section')
         for name in ("section", "explicit", "shared"):
             self.assertEqual(results["R / " + name]["status"], "PASSED")
+
+    @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
+    def test_browser_checks_container_and_field_label_collisions(self):
+        labels = {"duplicate": "Your Answer", "distinct": "Answer form"}
+        ready = {"op": "expect", "check": "visible", "target": {"role": "textbox", "name": "Your Answer"}}
+        _, _, plan = self.scoped_plan('Show "Your Answer"(role=textbox).', [ready])
+        cases = [{**plan["cases"][0], "title": name,
+                  "steps": [{"op": "goto", "url": "/" + name}, ready]} for name in labels]
+        directory = self.root / "suite"
+        compile_plan(self.input, directory, {"cases": cases})
+        suite = BrowserSuite(directory, Path(os.environ["REACT_PLAYWRIGHT_CLI"]),
+                             channel=os.environ.get("REACT_BROWSER_CHANNEL"), max_failures=0)
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                label = labels.get(self.path.lstrip("/"), "")
+                markup = (f'<section role="region" aria-label="{label}">'
+                          '<label for="a">Your Answer</label><textarea id="a"></textarea></section>')
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(markup.encode())
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                result = suite(f"http://127.0.0.1:{server.server_port}", self.root / "out", 160)
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+        self.assertEqual(result["kind"], "ASSERTION_FAILURE", result)
+        results = {case["title"]: case for case in result["cases"]}
+        duplicate = results["R / duplicate"]
+        self.assertEqual(duplicate["status"], "FAILED")
+        self.assertEqual(duplicate["plan_failure"]["step"]["number"], 2)
+        self.assertIn('<section> and form control <textarea> share the label "Your Answer"',
+                      duplicate["errors"][0]["message"])
+        self.assertEqual(results["R / distinct"]["status"], "PASSED")
 
     def setUp(self):
         self.temporary = TemporaryDirectory()

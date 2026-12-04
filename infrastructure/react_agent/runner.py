@@ -33,7 +33,7 @@ LOCATED_FAILURE_ROUND_LIMIT = 2
 
 
 def proxy_wrapped_connection_reset(error: Exception) -> bool:
-    """Identify the upstream transport reset that the model proxy reports as HTTP 400."""
+    """Identify transient upstream transport failures that the model proxy reports as HTTP 400."""
     if getattr(error, "status_code", None) != 400:
         return False
     body = getattr(error, "body", None)
@@ -44,7 +44,13 @@ def proxy_wrapped_connection_reset(error: Exception) -> bool:
     if not isinstance(upstream, dict) or upstream.get("code") != "proxy_error":
         return False
     message = upstream.get("message")
-    return isinstance(message, str) and "connection reset by peer" in message.casefold()
+    if not isinstance(message, str):
+        return False
+    normalized = message.casefold()
+    return any(marker in normalized for marker in (
+        "connection reset by peer", "stream error", "protocol_error", "broken pipe",
+        "unexpected eof", "connection closed", "timed out", "timeout",
+    ))
 
 
 def request_with_retries(request, timeout, events):

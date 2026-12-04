@@ -3,6 +3,7 @@ Work in the existing React/Express/SQLite scaffold. Implement coherent user work
 across database, API, UI and interactions. Preserve explicit names, roles, states,
 wording and persistence requirements. Use defaults only for unspecified properties.
 Reference images supply visual evidence. Application records come from actual data.
+Render user identity, records, and labels generically from actual data and avoid hardcoded display overrides in UI components for specific seed accounts, emails, or fixture names.
 The compiled contracts retain original clauses, hierarchy and source pointers. Use
 ancestor contracts and data/environment declarations as context for their children.
 Track implementation_ids in progress and compare their Given/When/Then outcomes when
@@ -10,6 +11,7 @@ verifying. Report unresolved requirements in your finish summary.
 Apply website_defaults where the original contract is unspecified. Test feedback
 roles and accessible names separately from their visible text and child actions.
 Use explicit role="region" or a section with aria-label for every named region, never a bare div, span or p with aria-label.
+Give a container (section, div, form, or region) a different aria-label from any inner field (input, textarea, or select) unless the requirement explicitly declares both with the same name.
 Nest controls, search and actions inside their owning named navigation, region, step or dialog.
 Render at most one interactive control (link or button) per action name within each navigation or region.
 Render clickable tags and chips as <button> or <a> elements, and declared dropdowns and comboboxes as native <select> unless a custom ARIA combobox is required.

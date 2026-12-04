@@ -291,6 +291,9 @@ def compile_requirements(directory: Path) -> tuple[dict, dict]:
                 "Its name alone does not require a separate visible heading or text node. "
                 'Generic div, span and p elements with aria-label do not expose the region role. '
                 'Every named region needs an explicit role="region" or a section with aria-label. '
+                              "Give a container (section, div, form, or region) a different aria-label from any "
+                              "inner field (input, textarea, or select) unless the requirement explicitly "
+                              "declares both with the same name. "
                 "Explicit original role, name and visible-text requirements take precedence.",
         },
     }

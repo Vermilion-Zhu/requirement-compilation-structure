@@ -215,10 +215,10 @@ async function checkNumericOrder(items: Locator, ascending: boolean): Promise<vo
     .toMatchObject({ enoughAmounts: true, ordered: true });
 }
 
-async function findInvalidDeclaredRegion(page: Page, regionOnlyLabels: string[]): Promise<{ label: string; tag: string } | null> {
-  if (!regionOnlyLabels.length) return null;
-  return await page.evaluate(labels => {
-    const names = new Set(labels);
+type DomHygieneLabels = { regionOnlyLabels: string[]; allowedDualLabels: string[] };
+
+async function findDomHygieneIssue(page: Page, labels: DomHygieneLabels): Promise<string | null> {
+  return await page.evaluate(({ regionOnlyLabels, allowedDualLabels }) => {
     const isVisible = (element: Element) => {
       if (element.closest('[aria-hidden="true"]')) return false;
       const { width, height } = element.getBoundingClientRect();
@@ -226,18 +226,44 @@ async function findInvalidDeclaredRegion(page: Page, regionOnlyLabels: string[])
       const style = getComputedStyle(element);
       return style.visibility === "visible" && style.opacity !== "0";
     };
-    const validRegions = new Set<string>();
-    for (const element of document.querySelectorAll('section[aria-label], [role="region"][aria-label]')) {
-      const label = element.getAttribute("aria-label")!.trim();
-      if (names.has(label) && isVisible(element)) validRegions.add(label);
+    if (regionOnlyLabels.length) {
+      const names = new Set(regionOnlyLabels);
+      const validRegions = new Set<string>();
+      for (const element of document.querySelectorAll('section[aria-label], [role="region"][aria-label]')) {
+        const label = element.getAttribute("aria-label")!.trim();
+        if (names.has(label) && isVisible(element)) validRegions.add(label);
+      }
+      for (const element of document.querySelectorAll(":is(div, span, p)[aria-label]:not([role])")) {
+        const label = element.getAttribute("aria-label")!.trim();
+        if (!names.has(label) || validRegions.has(label)) continue;
+        if (isVisible(element)) {
+          return `Declared region "${label}" appears on a visible <${element.localName}> without a role. Add role="region" or use a <section> with aria-label.`;
+        }
+      }
     }
-    for (const element of document.querySelectorAll(":is(div, span, p)[aria-label]:not([role])")) {
-      const label = element.getAttribute("aria-label")!.trim();
-      if (!names.has(label) || validRegions.has(label)) continue;
-      if (isVisible(element)) return { label, tag: element.localName };
+
+    const allowed = new Set(allowedDualLabels);
+    const containerSelector = ':is(section, div, form, article, aside, main, [role="region"])[aria-label]';
+    const excludedInputTypes = new Set(["hidden", "submit", "button", "reset"]);
+    for (const control of document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>("input, textarea, select")) {
+      if (control instanceof HTMLInputElement && excludedInputTypes.has(control.type)) continue;
+      if (!isVisible(control)) continue;
+      const fieldLabels = new Set([control.getAttribute("aria-label")?.trim()]);
+      for (const label of control.labels ?? []) {
+        const copy = label.cloneNode(true) as HTMLLabelElement;
+        copy.querySelectorAll("input, textarea, select, button").forEach(nested => nested.remove());
+        fieldLabels.add(copy.textContent?.trim());
+      }
+      for (let ancestor = control.parentElement; ancestor; ancestor = ancestor.parentElement) {
+        if (!ancestor.matches(containerSelector)) continue;
+        const label = ancestor.getAttribute("aria-label")!.trim();
+        if (label && fieldLabels.has(label) && !allowed.has(label)) {
+          return `Container <${ancestor.localName}> and form control <${control.localName}> share the label "${label}".`;
+        }
+      }
     }
     return null;
-  }, regionOnlyLabels);
+  }, labels);
 }
 
 function pagePath(page: Page): string {
@@ -346,14 +372,23 @@ async function executeStep(page: Page, step: Step, variables: Record<string, str
 export async function execute(page: Page, plan: CasePlan, declarations: Record<string, Declaration>, applicationURL?: string): Promise<void> {
   const regionLabels = new Set<string>();
   const otherLabels = new Set<string>();
+  const containerRoles = new Set(["region", "form", "dialog", "group", "navigation"]);
+  const fieldRoles = new Set(["textbox", "searchbox", "combobox", "spinbutton", "listbox", "checkbox", "radio", "slider", "switch"]);
+  const containerLabels = new Set<string>();
+  const fieldLabels = new Set<string>();
   for (const declaration of Object.values(declarations)) {
     const label = (declaration.resolved_accessible_name ?? declaration.default_accessible_name ?? declaration.label).trim();
     if (!label || declaration.template || /[{}]/.test(label)) continue;
     (declaration.role === "region" ? regionLabels : otherLabels).add(label);
+    if (containerRoles.has(declaration.role)) containerLabels.add(label);
+    if (fieldRoles.has(declaration.role)) fieldLabels.add(label);
   }
-  const regionOnlyLabels = [...regionLabels].filter(label => !otherLabels.has(label));
+  const hygieneLabels = {
+    regionOnlyLabels: [...regionLabels].filter(label => !otherLabels.has(label)),
+    allowedDualLabels: [...containerLabels].filter(label => fieldLabels.has(label)),
+  };
   const checkedPaths = new Map<Page, Set<string>>();
-  let invalidRegion: { label: string; tag: string } | null = null;
+  let hygieneIssue: string | null = null;
   const variables = Object.fromEntries(Object.entries(plan.variables ?? {}).map(([key, item]) => {
     if (!item.unique) return [key, item.value];
     const identity = randomUUID();
@@ -420,11 +455,11 @@ export async function execute(page: Page, plan: CasePlan, declarations: Record<s
         if (step.op !== "expect" && step.op !== "hover") {
           checkedPaths.get(actorPage)?.clear();
         }
-        if (step.op === "expect" && regionOnlyLabels.length && !invalidRegion) {
+        if (step.op === "expect" && !hygieneIssue) {
           const path = pagePath(actorPage);
           const checked = checkedPaths.get(actorPage)!;
           if (!checked.has(path)) {
-            invalidRegion = await findInvalidDeclaredRegion(actorPage, regionOnlyLabels);
+            hygieneIssue = await findDomHygieneIssue(actorPage, hygieneLabels);
             checked.add(path);
           }
         }
@@ -443,17 +478,15 @@ export async function execute(page: Page, plan: CasePlan, declarations: Record<s
       }
     }
     for (const actorPage of actorPages.values()) {
-      if (invalidRegion) break;
+      if (hygieneIssue) break;
       const path = pagePath(actorPage);
       const checked = checkedPaths.get(actorPage);
       if (!checked?.has(path)) {
-        invalidRegion = await findInvalidDeclaredRegion(actorPage, regionOnlyLabels);
+        hygieneIssue = await findDomHygieneIssue(actorPage, hygieneLabels);
         checked?.add(path);
       }
     }
-    if (invalidRegion) {
-      throw new Error(`Declared region "${invalidRegion.label}" appears on a visible <${invalidRegion.tag}> without a role. Add role="region" or use a <section> with aria-label.`);
-    }
+    if (hygieneIssue) throw new Error(hygieneIssue);
     annotations.splice(annotations.indexOf(diagnostic), 1);
   } finally {
     removeListeners.forEach(remove => remove());

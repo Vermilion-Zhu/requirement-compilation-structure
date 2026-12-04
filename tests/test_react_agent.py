@@ -63,6 +63,19 @@ class ReactAgentTests(unittest.TestCase):
                 self.assertEqual(request.call_count, 2)
                 self.assertEqual([event["status_code"] for event in events], [400])
 
+    def test_proxy_wrapped_http2_stream_error_retries_the_same_request(self):
+        response = httpx.Response(400, request=httpx.Request("POST", "https://example.com"))
+        payload = {"type": "model_proxy_error",
+                   "upstream": {"code": "proxy_error", "type": "invalid_request_error",
+                                "message": "stream error: stream ID 291; PROTOCOL_ERROR; received from peer"}}
+        error = BadRequestError("Model proxy error", response=response, body={"error": payload})
+        request = Mock(side_effect=[error, "ok"])
+        events = []
+        with patch("infrastructure.react_agent.runner.sleep"):
+            self.assertEqual(request_with_retries(request, 300, events), "ok")
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual([event["status_code"] for event in events], [400])
+
     def test_proxy_wrapped_invalid_request_is_not_retried(self):
         response = httpx.Response(400, request=httpx.Request("POST", "https://example.com"))
         for payload in (
