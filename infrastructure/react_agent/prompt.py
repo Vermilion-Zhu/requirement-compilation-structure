@@ -18,6 +18,7 @@ Render at most one interactive control (link or button) per action name within e
 Expose form validation rejections with explicit role="alert" (or the declared feedback role) and aria-invalid="true" on rejected inputs, and render a user's display name once as the primary identity element within a profile summary region rather than repeating identical identity paragraphs.
 Render clickable tags and chips as <button> or <a> elements, and declared dropdowns and comboboxes as native <select> unless a custom ARIA combobox is required.
 Keep modals and dialogs within the viewport using max-height: 90vh and overflow-y: auto or a scrollable body so Done, Save and Close remain clickable.
+Render post-submit status feedback outside dialogs that close on submission, keep numeric metric regions purely numeric without appending label words, and render activity entries as combined text without standalone actor-name spans that repeat the header identity.
 Honor ui_declarations.container ownership. An action declared inside feedback belongs
 inside that feedback element, whose explicit label keeps its accessible name separate.
 Use ui_declarations.destination_role when first implementing a collection and reuse

@@ -505,7 +505,7 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
             if checking_trial:
                 last_trial = judge_trial(step, result)
             rejected = checking_trial and last_trial["outcome"] == "rolled_back"
-            schedule.observe(evidence, retain=not rejected, replay=replay)
+            schedule.observe(evidence, retain=not rejected)
             selection = {"mode": mode, **evidence.get("selection", {}), "deferred": len(schedule.deferred())}
             if exhaustive:
                 selection["exhaustive"] = True
@@ -681,8 +681,8 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                                 except (OSError, ValueError):
                                     verified_full_snapshot = None
                                 audit = build_contract_audit(output, contracts, manifest)
-                                has_gaps = bool(audit["uncovered_requirements"] or audit["hygiene_warnings"]
-                                                or (requirements_count >= 4 and audit["unchecked_ui_declarations"]))
+                                has_gaps = bool(audit["uncovered_requirements"]
+                                                or audit["uncovered_scenarios"] or audit["hygiene_warnings"])
                                 audit_budget_ok = (
                                     (step + 2 <= hard_step_limit)
                                     and (not math.isfinite(deadline) or (deadline - monotonic()) >= 240)

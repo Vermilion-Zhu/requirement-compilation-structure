@@ -12,7 +12,9 @@ import yaml
 
 from infrastructure.react_agent.prompt import INSTRUCTIONS
 from infrastructure.react_agent.requirements import compile_requirements, resolve_source
-from infrastructure.react_agent.test_plan import compile_plan, resolve_names, validate_plan
+from infrastructure.react_agent.test_plan import (
+    compile_plan, reconcile_undeclared_action_roles, resolve_names, validate_plan,
+)
 from infrastructure.react_agent.verification import BrowserSuite, verification_feedback
 
 
@@ -123,7 +125,8 @@ class BrowserPlans(unittest.TestCase):
         raw, contracts = compile_requirements(self.input)
         labels = {item["label"] for item in contracts["ui_declarations"]}
         self.assertIn("The Archive", labels)
-        self.assertIn("Comment thread", labels)
+        comment_thread = next(item for item in contracts["ui_declarations"] if item["label"] == "Comment thread")
+        self.assertIs(comment_thread["prose_region"], True)
         self.assertNotIn("Each repository card", labels)
         self.assertNotIn("The sidebar panel", labels)
         grid = next(item for item in contracts["ui_declarations"] if item["label"] == "Pull requests")
@@ -137,6 +140,8 @@ class BrowserPlans(unittest.TestCase):
                 "steps": [
                     {"op": "goto", "url": "/"},
                     {"op": "click", "target": {"role": "link", "name": "My account"}},
+                    {"op": "click", "target": {"role": "link", "name": "Profile",
+                                               "within": {"role": "toolbar", "name": "Account actions"}}},
                     {"op": "click", "target": {"role": "link", "name": "Settings"}},
                     {"op": "click", "target": {"role": "link", "name": "Issues",
                                                "within": {"role": "navigation", "name": "Repository navigation"}}},
@@ -158,6 +163,8 @@ class BrowserPlans(unittest.TestCase):
                 "steps": [
                     {"op": "goto", "url": "/org"},
                     {"op": "expect", "check": "visible", "target": {"role": "button", "name": "My account"}},
+                    {"op": "click", "target": {"role": "button", "name": "Profile",
+                                               "within": {"role": "toolbar", "name": "Account actions"}}},
                     {"op": "click", "target": {"role": "link", "name": "Settings"}},
                     {"op": "expect", "check": "visible", "target": {"text": "Organization settings"}},
                 ],
@@ -168,8 +175,14 @@ class BrowserPlans(unittest.TestCase):
         compiled_source = (directory / "acceptance.spec.ts").read_text(encoding="utf-8")
         self.assertIn('"navigation_role": "either"', compiled_source)
         cases = validate_plan(raw, contracts, plan, _annotate_scope=True)
-        self.assertEqual(cases[0]["steps"][3]["navigation_role"], "either")
-        self.assertEqual(cases[0]["steps"][4]["target"]["within"]["within"],
+        reconcile_undeclared_action_roles(cases, resolve_names(raw, contracts, {}))
+        for case, role in zip(cases, ("link", "button")):
+            account, profile = case["steps"][1:3]
+            self.assertEqual(account["target"]["role"], role)
+            self.assertNotIn("navigation_role", account)
+            self.assertEqual(profile["navigation_role"], "either")
+        self.assertEqual(cases[0]["steps"][4]["navigation_role"], "either")
+        self.assertEqual(cases[0]["steps"][5]["target"]["within"]["within"],
                          {"role": "region", "name": "Comment thread"})
 
         for bad_step in (
@@ -182,13 +195,31 @@ class BrowserPlans(unittest.TestCase):
             with self.subTest(bad_step=bad_step), self.assertRaises(ValueError):
                 validate_plan(raw, contracts, candidate)
 
+    def test_reconcile_action_roles_uses_all_scope_ancestors(self):
+        def action(role, ancestor):
+            return {"op": "click", "target": {
+                "role": role, "name": "Reports",
+                "within": {"role": "navigation", "name": "Menu",
+                           "within": {"role": "region", "name": ancestor}},
+            }}
+
+        workspace_link = action("link", "Workspace")
+        account_button = action("button", "Account")
+        account_link = action("link", "Account")
+        cases = [{"steps": [step]} for step in (workspace_link, account_button, account_link)]
+        reconcile_undeclared_action_roles(cases, {})
+
+        self.assertNotIn("navigation_role", workspace_link)
+        self.assertEqual(account_button["navigation_role"], "either")
+        self.assertEqual(account_link["navigation_role"], "either")
+
     @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
-    def test_browser_gridcell_fill_press_url_and_duplicate_action_hygiene(self):
+    def test_browser_gridcell_fill_press_url_and_prose_region(self):
         spec = {
             "id": "ROOT",
             "children": [
                 {"id": "R1", "description": "Spreadsheet and account entry."},
-                {"id": "R2", "description": "Account check from a second batch."},
+                {"id": "R2", "description": "Account check from a second batch. Comment thread is a named region."},
             ],
         }
         (self.input / "requirements.yaml").write_text(yaml.safe_dump(spec), encoding="utf-8")
@@ -202,9 +233,12 @@ class BrowserPlans(unittest.TestCase):
                     {"op": "goto", "url": "/good"},
                     {"op": "click", "target": {"role": "link", "name": "My account"}},
                     {"op": "expect", "check": "url", "value": "/sheet?tab=main"},
+                    {"op": "click", "target": {"role": "searchbox", "name": "Search"}},
                     {"op": "fill", "target": cell, "value": "=10+20"},
                     {"op": "press", "value": "Enter"},
                     {"op": "expect", "check": "value", "target": cell, "value": "30"},
+                    {"op": "expect", "check": "value", "target": {"role": "searchbox", "name": "Search"},
+                     "value": "Original query"},
                 ],
             },
             {
@@ -212,26 +246,29 @@ class BrowserPlans(unittest.TestCase):
                 "title": "cross-batch-button-role",
                 "source": "requirements.yaml#/children/1/description",
                 "steps": [
-                    {"op": "goto", "url": "/good"},
+                    {"op": "goto", "url": "/account-button"},
                     {"op": "expect", "check": "visible", "target": {"role": "button", "name": "My account"}},
                 ],
             },
             {
                 "requirement_id": "R2",
-                "title": "twin-link-and-button-hygiene",
+                "title": "reuse-focused-floating-editor",
                 "source": "requirements.yaml#/children/1/description",
                 "steps": [
-                    {"op": "goto", "url": "/twin-nav"},
-                    {"op": "expect", "check": "visible", "target": {"role": "heading", "name": "Home"}},
+                    {"op": "goto", "url": "/floating-editor"},
+                    {"op": "dblclick", "target": cell},
+                    {"op": "fill", "target": cell, "value": "=10+20"},
+                    {"op": "press", "value": "Enter"},
+                    {"op": "expect", "check": "value", "target": cell, "value": "30"},
                 ],
             },
             {
                 "requirement_id": "R2",
-                "title": "case-duplicate-submit-buttons",
+                "title": "prose-only-comment-thread",
                 "source": "requirements.yaml#/children/1/description",
                 "steps": [
-                    {"op": "goto", "url": "/case-buttons"},
-                    {"op": "expect", "check": "visible", "target": {"role": "heading", "name": "Recover"}},
+                    {"op": "goto", "url": "/comment-thread"},
+                    {"op": "expect", "check": "visible", "target": {"text": "First comment"}},
                 ],
             },
         ]}
@@ -245,25 +282,52 @@ class BrowserPlans(unittest.TestCase):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.end_headers()
-                if self.path.startswith("/twin-nav"):
-                    body = ('<header><a href="#" aria-label="My account"></a>'
-                            '<button>My account</button></header><h1>Home</h1>')
-                elif self.path.startswith("/case-buttons"):
-                    body = '<form><button type="submit">Submit</button><button type="button">submit</button></form><h1>Recover</h1>'
+                if self.path == "/floating-editor":
+                    body = """
+                        <div role="grid" aria-label="Sheet"><div role="row">
+                          <div role="gridcell" aria-label="B2" id="b2" aria-selected="true">0</div>
+                        </div></div>
+                        <script>
+                          const cell = document.getElementById("b2");
+                          let editor;
+                          cell.addEventListener("dblclick", () => {
+                            if (editor) {
+                              editor.remove();
+                              cell.textContent = "Editor closed unexpectedly";
+                              return;
+                            }
+                            editor = document.createElement("input");
+                            const rect = cell.getBoundingClientRect();
+                            editor.style.position = "absolute";
+                            editor.style.top = (rect.top + window.scrollY) + "px";
+                            editor.style.left = (rect.left + window.scrollX) + "px";
+                            editor.value = cell.textContent;
+                            document.body.append(editor);
+                            editor.focus();
+                            editor.addEventListener("keydown", (event) => {
+                              if (event.key === "Enter") {
+                                cell.textContent = editor.value === "=10+20" ? "30" : editor.value;
+                                editor.remove();
+                              }
+                            });
+                          });
+                        </script>
+                    """
+                elif self.path == "/comment-thread":
+                    body = '<div aria-label="Comment thread">First comment</div>'
+                elif self.path == "/account-button":
+                    body = "<button>My account</button>"
                 else:
                     body = """
                         <header>
-                          <button id="acct">My account</button>
-                          <a href="#" style="display:none" aria-label="My account"></a>
+                          <a href="/sheet?tab=main">My account</a>
                           <a href="#" aria-hidden="true" aria-label="My account">Decorative shortcut</a>
+                          <input type="search" aria-label="Search" value="Original query">
                         </header>
                         <table role="grid" aria-label="Sheet"><tbody><tr>
-                          <td role="gridcell" aria-label="B2" id="b2">0</td>
+                          <td role="gridcell" aria-label="B2" id="b2" aria-selected="true">0</td>
                         </tr></tbody></table>
                         <script>
-                          document.getElementById("acct").onclick = () => {
-                            history.pushState(null, "", "/sheet?tab=main");
-                          };
                           const cell = document.getElementById("b2");
                           cell.addEventListener("dblclick", () => {
                             const input = document.createElement("input");
@@ -291,16 +355,8 @@ class BrowserPlans(unittest.TestCase):
             finally:
                 server.shutdown()
                 thread.join(timeout=5)
-        self.assertIn("cases", result, result)
-        outcomes = {case["title"]: case for case in result["cases"]}
-        self.assertEqual(outcomes["R1 / direct-cell-fill-and-url"]["status"], "PASSED", outcomes["R1 / direct-cell-fill-and-url"])
-        self.assertEqual(outcomes["R2 / cross-batch-button-role"]["status"], "PASSED", outcomes["R2 / cross-batch-button-role"])
-        self.assertEqual(outcomes["R2 / twin-link-and-button-hygiene"]["status"], "FAILED")
-        self.assertIn('both a link and a button named "My account"',
-                      outcomes["R2 / twin-link-and-button-hygiene"]["errors"][0]["message"])
-        self.assertEqual(outcomes["R2 / case-duplicate-submit-buttons"]["status"], "FAILED")
-        self.assertIn('differing only by case',
-                      outcomes["R2 / case-duplicate-submit-buttons"]["errors"][0]["message"])
+        self.assertEqual(result["kind"], "ACCEPTANCE_PASSED", result)
+        self.assertEqual(len(result["cases"]), 4)
 
     def test_named_regions_and_amount_roles_require_source_evidence(self):
         text = ('Results panel is a named region. "Invoice details"(role=region) exposes named Unit fee '

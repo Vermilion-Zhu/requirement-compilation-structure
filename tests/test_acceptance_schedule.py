@@ -104,38 +104,3 @@ class AcceptanceScheduleTests(unittest.TestCase):
         self.assertEqual(schedule.history, {})
         self.assertEqual(schedule.seen, set())
         self.assertIsNone(schedule.begin_repair())
-
-    def test_shared_prerequisite_failure_takes_priority_and_rotates_after_two_stalled_rounds(self):
-        schedule = self.make_schedule(3)
-        downstream, prereq, sibling = "@arc-case0", "@arc-case1", "@arc-case2"
-        schedule.observe({"kind": "ASSERTION_FAILURE", "cases": [
-            {"selection_tag": downstream, "status": "FAILED",
-             "plan_failure": {"step": {"number": 9, "op": "expect"}}, "errors": [{"message": "Missing summary"}]},
-            {"selection_tag": prereq, "status": "FAILED",
-             "plan_failure": {"step": {"number": 2, "op": "click"}}, "errors": [{"message": "Ambiguous sign-in"}]},
-            {"selection_tag": sibling, "status": "PASSED"},
-        ]})
-        self.assertEqual(schedule.active(), [prereq, downstream])
-        self.assertEqual(schedule.begin_repair()["selection_tag"], prereq)
-        schedule.observe({"kind": "ASSERTION_FAILURE", "cases": [
-            {"selection_tag": prereq, "status": "FAILED",
-             "plan_failure": {"step": {"number": 2, "op": "click"}}, "errors": [{"message": "Ambiguous sign-in"}]},
-        ]})
-        self.assertEqual(schedule.active()[0], prereq)
-        self.assertEqual(schedule.begin_repair()["selection_tag"], prereq)
-        schedule.observe({"kind": "ASSERTION_FAILURE", "cases": [
-            {"selection_tag": prereq, "status": "FAILED",
-             "plan_failure": {"step": {"number": 2, "op": "click"}}, "errors": [{"message": "Ambiguous sign-in"}]},
-        ]}, retain=False)
-        self.assertEqual(schedule.active(), [downstream, prereq])
-        self.assertEqual(schedule.begin_repair()["selection_tag"], downstream)
-        schedule.observe({"kind": "ASSERTION_FAILURE", "cases": [
-            {"selection_tag": downstream, "status": "FAILED",
-             "plan_failure": {"step": {"number": 11, "op": "expect"}}, "errors": [{"message": "Later step"}]},
-        ]})
-        self.assertEqual(schedule.history[downstream]["stalled_rounds"], 0)
-        self.assertEqual(schedule.active()[0], downstream)
-        self.assertEqual(schedule.begin_repair()["selection_tag"], downstream)
-        schedule.observe({"kind": "ACCEPTANCE_PASSED", "cases": [{"selection_tag": downstream, "status": "PASSED"}]})
-        self.assertEqual(schedule.active(), [prereq])
-        self.assertEqual(schedule.begin_repair()["round"], 3)

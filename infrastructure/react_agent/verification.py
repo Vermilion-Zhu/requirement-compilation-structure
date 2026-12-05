@@ -95,7 +95,7 @@ def record_failure_details(headline: str) -> dict | None:
     return details
 
 
-MAX_INLINE_FAILURES = 4
+MAX_INLINE_FAILURES = 8
 MAX_CASE_ERROR_CHARS = 2400
 
 

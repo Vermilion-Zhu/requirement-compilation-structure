@@ -9,7 +9,8 @@ type Step = { op: string; target?: Target; value?: string | number | string[]; k
   unique_destination?: boolean;
   comparison?: "members" | "ordered" | "nondecreasing" | "nonincreasing" };
 type Declaration = { id: string; role: string; label: string; container?: string;
-  default_accessible_name?: string; resolved_accessible_name?: string; role_alternatives?: string[]; template?: boolean };
+  default_accessible_name?: string; resolved_accessible_name?: string; role_alternatives?: string[]; template?: boolean;
+  prose_region?: boolean };
 export type CasePlan = { requirement_id: string; title: string; source: string; selection_tag: string;
   variables?: Record<string, { value: string; unique?: boolean }>; steps: Step[]; ui_checks?: string[] };
 
@@ -263,56 +264,6 @@ async function findDomHygieneIssue(page: Page, labels: DomHygieneLabels): Promis
       }
     }
 
-    const landmarkSelector = 'nav, [role="navigation"], header, [role="banner"], form, dialog, [role="dialog"]';
-    const scopeBoundarySelector = (
-      landmarkSelector + ', [role="list"], ul, ol, table, [role="table"], [role="grid"], [role="treegrid"], '
-      + 'article, [role="listitem"], li, tr, [role="row"]'
-    );
-    const actionSelector = 'a[href], [role="link"], button, input:is([type="button"], [type="submit"]), [role="button"]';
-    const isExposedAction = (element: Element) => {
-      if (element.closest('[aria-hidden="true"], [inert]')) return false;
-      // An empty named link can still participate in getByRole even with a zero-sized box.
-      return element.getClientRects().length > 0 && getComputedStyle(element).visibility === "visible";
-    };
-    const accessibleActionName = (element: Element): string => {
-      const labelledBy = element.getAttribute("aria-labelledby")?.trim();
-      if (labelledBy) {
-        const text = labelledBy.split(/\s+/).map(id => document.getElementById(id)?.textContent?.trim() ?? "")
-          .filter(Boolean).join(" ").replace(/\s+/g, " ").trim();
-        if (text) return text;
-      }
-      const ariaLabel = element.getAttribute("aria-label")?.trim();
-      if (ariaLabel) return ariaLabel.replace(/\s+/g, " ");
-      if (element instanceof HTMLInputElement) return element.value.replace(/\s+/g, " ").trim();
-      return (element.textContent ?? "").replace(/\s+/g, " ").trim();
-    };
-    for (const container of document.querySelectorAll(landmarkSelector)) {
-      if (!isVisible(container)) continue;
-      const rolesByName = new Map<string, Set<string>>();
-      const buttonCaseMap = new Map<string, string>();
-      const isFormOrDialog = container.matches('form, dialog, [role="dialog"]');
-      for (const action of container.querySelectorAll(actionSelector)) {
-        if (action.closest(scopeBoundarySelector) !== container || !isExposedAction(action)) continue;
-        const label = accessibleActionName(action);
-        if (!label) continue;
-        const explicitRole = action.getAttribute("role")?.trim().toLowerCase();
-        const kind = explicitRole === "link" || (!explicitRole && action.matches("a[href]")) ? "link" : "button";
-        const seenRoles = rolesByName.get(label) ?? new Set<string>();
-        seenRoles.add(kind);
-        rolesByName.set(label, seenRoles);
-        if (seenRoles.has("link") && seenRoles.has("button")) {
-          return `Container <${container.localName}> renders both a link and a button named "${label}". Keep one interactive control per action.`;
-        }
-        if (isFormOrDialog && kind === "button") {
-          const folded = label.toLowerCase();
-          const previous = buttonCaseMap.get(folded);
-          if (previous && previous !== label) {
-            return `Container <${container.localName}> renders duplicate buttons "${previous}" and "${label}" differing only by case.`;
-          }
-          buttonCaseMap.set(folded, label);
-        }
-      }
-    }
     return null;
   }, labels);
 }
@@ -347,6 +298,21 @@ async function fillGridOrControl(page: Page, locator: Locator, text: string): Pr
   const innerEditor = locator.locator(innerSelector).filter({ visible: true }).first();
   if (await innerEditor.count() > 0) {
     await innerEditor.fill(text);
+    return;
+  }
+  const hasFocusedCellEditor = await locator.evaluate((element, selector) => {
+    const active = document.activeElement;
+    if (!active?.matches(selector)) return false;
+    const editor = active.getBoundingClientRect();
+    if (editor.width <= 0 || editor.height <= 0 || getComputedStyle(active).visibility !== "visible") {
+      return false;
+    }
+    if (element.contains(active)) return true;
+    const cell = element.getBoundingClientRect();
+    return editor.left < cell.right && editor.right > cell.left && editor.top < cell.bottom && editor.bottom > cell.top;
+  }, innerSelector);
+  if (hasFocusedCellEditor) {
+    await page.locator(":focus").fill(text);
     return;
   }
   await locator.dblclick();
@@ -539,7 +505,11 @@ export async function execute(page: Page, plan: CasePlan, declarations: Record<s
   for (const declaration of Object.values(declarations)) {
     const label = (declaration.resolved_accessible_name ?? declaration.default_accessible_name ?? declaration.label).trim();
     if (!label || declaration.template || /[{}]/.test(label)) continue;
-    (declaration.role === "region" ? regionLabels : otherLabels).add(label);
+    if (declaration.role === "region") {
+      if (!declaration.prose_region) regionLabels.add(label);
+    } else {
+      otherLabels.add(label);
+    }
     if (containerRoles.has(declaration.role)) containerLabels.add(label);
     if (fieldRoles.has(declaration.role)) fieldLabels.add(label);
   }

@@ -221,7 +221,9 @@ def ui_declarations(contracts: list[dict]) -> list[dict]:
             continue
         declaration = {"id": f"UI-{len(declarations)+1}", "requirement_id": rid, "source": pointer,
                        "evidence": evidence, "role": "region", "label": label, "template": False}
-        if convention:
+        if convention is None:
+            declaration["prose_region"] = True
+        else:
             declaration["amount_region_source"] = convention
         declarations.append(declaration)
         identities[rid, "region", label] = declaration

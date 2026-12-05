@@ -1131,12 +1131,12 @@ description: 'Show "Saved"(role=status) with "Undo"(role=button).'
             "status": "FAILED",
             "plan_failure": {"step": {"number": i + 1, "op": "click"}},
             "errors": [{"message": giant if i == 0 else f"Missing item {i}", "stack": "long stack"}],
-        } for i in range(10)]
+        } for i in range(14)]
         feedback = verification_feedback({"passed": False, "acceptance": {"kind": "ASSERTION_FAILURE", "cases": cases}})
-        self.assertEqual(len(feedback["failed_cases"]), 4)
+        self.assertEqual(len(feedback["failed_cases"]), 8)
         self.assertEqual(feedback["omitted_failure_count"], 6)
         self.assertEqual(len(feedback["other_failed_cases"]), 6)
-        self.assertEqual(feedback["other_failed_cases"][0], {"title": "REQ-4 / Case 4", "step": 5})
+        self.assertEqual(feedback["other_failed_cases"][0], {"title": "REQ-8 / Case 8", "step": 9})
         first_msg = feedback["failed_cases"][0]["errors"][0]["message"]
         self.assertLessEqual(len(first_msg), 2500)
         self.assertIn("strict mode violation", first_msg)

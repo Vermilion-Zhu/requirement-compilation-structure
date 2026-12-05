@@ -897,13 +897,14 @@ def reconcile_undeclared_action_roles(cases: list[dict], declarations: dict) -> 
     def scope_key(within):
         if not isinstance(within, dict):
             return None
+        parent_key = scope_key(within.get("within"))
         if uid := within.get("declaration"):
             decl = declarations.get(uid)
             if decl:
                 label = decl.get("resolved_accessible_name", decl.get("default_accessible_name", decl["label"]))
-                return (decl["role"], label)
+                return (decl["role"], label, parent_key)
         if within.get("role") and within.get("name"):
-            return (within["role"], within["name"])
+            return (within["role"], within["name"], parent_key)
         return json.dumps(within, sort_keys=True)
 
     roles_by_key = {}
@@ -921,18 +922,10 @@ def reconcile_undeclared_action_roles(cases: list[dict], declarations: dict) -> 
                 continue
             key = (scope_key(selector.get("within")), name)
             roles_by_key.setdefault(key, set()).add(role)
-            candidates.append((key, name, step))
+            candidates.append((key, step))
 
-    unscoped_conflicts = {name for (scope, name), roles in roles_by_key.items()
-                          if scope is None and {"link", "button"} <= roles}
-    scoped_roles_by_name = {}
-    for (_, name), roles in roles_by_key.items():
-        scoped_roles_by_name.setdefault(name, set()).update(roles)
-
-    for key, name, step in candidates:
-        if {"link", "button"} <= roles_by_key[key] or (
-                key[0] is None and {"link", "button"} <= scoped_roles_by_name.get(name, set())) or (
-                name in unscoped_conflicts):
+    for key, step in candidates:
+        if key[0] is not None and {"link", "button"} <= roles_by_key[key]:
             step["navigation_role"] = "either"
 
 
