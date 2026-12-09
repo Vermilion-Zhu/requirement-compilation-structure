@@ -22,7 +22,7 @@ from infrastructure.react_agent.prompt import INSTRUCTIONS
 from infrastructure.react_agent.provenance import fingerprint as framework_fingerprint
 from infrastructure.react_agent.requirements import compile_requirements
 from infrastructure.react_agent.tools import Workspace
-from infrastructure.react_agent.verification import BrowserSuite, verification_failure_key, verification_feedback
+from infrastructure.react_agent.verification import BrowserSuite, compact_failed_case, verification_failure_key, verification_feedback
 from infrastructure.shared.models.text import TextModel, parse_json_object, reasoning_arguments
 from infrastructure.shared.project.initialize import initialize_project
 from infrastructure.utils.files import save_json
@@ -483,6 +483,52 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                   flush=True)
             yield {"tool": "verify", "summary": "Controller recheck after diagnostics"}, True
 
+    def replay_shared_state(step, evidence, build, audit_ready):
+        """Probe whether frozen cases still pass when one fresh database outlives each case."""
+        checks = report.get("shared_state_checks", [])
+        if len(checks) >= 2 or (not checks and not audit_ready):
+            return []
+        source = workspace.implementation_fingerprint()
+        if checks and (not checks[0]["located_failures"] or not source or checks[0]["source"] == source):
+            return []
+        cases = evidence.get("cases", [])
+        if len(cases) < 2 or any(case.get("status") != "PASSED" for case in cases):
+            return []
+        duration = evidence.get("stats", {}).get("duration", 0) / 1000
+        if not duration:
+            return []
+        reuse_build = bool(build and build[1] is not None)
+        timeout = min(420, max(75, 1.35 * duration + 15))
+        required_reserve = 240 if not checks else 5
+        if deadline - monotonic() < timeout + required_reserve:
+            report["shared_state_skip_reason"] = "Insufficient time for shared replay and the remaining audit"
+            return []
+
+        def use_shared_server(url, artifacts, remaining):
+            return acceptance(url, artifacts, remaining, exhaustive=True)
+
+        tick = monotonic()
+        try:
+            outcome = startup_check(output, timeout, acceptance=use_shared_server, reuse_build=reuse_build)
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+            outcome = {"passed": False, "stage": "tool", "error": str(error)}
+        extra = outcome.get("acceptance", {})
+        status = extra.get("kind") or outcome.get("stage", "VERIFICATION_ERROR")
+        passed_tags = {case["selection_tag"] for case in cases if case.get("selection_tag")}
+        failures = [case for case in extra.get("cases", []) if case.get("status") == "FAILED"
+                    and case.get("selection_tag") in passed_tags and case.get("plan_failure")]
+        if status != "ASSERTION_FAILURE":
+            failures = []
+        path = arc / "verification" / f"shared-{uuid4().hex[:12]}.json"
+        save_json(path, outcome)
+        entry = {"step": step, "source": source, "status": status, "located_failures": len(failures),
+                 "build_reused": reuse_build, "seconds": monotonic() - tick,
+                 "report_path": path.relative_to(output).as_posix()}
+        report.setdefault("shared_state_checks", []).append(entry)
+        record({"shared_state_check": entry})
+        print(f"[VERIFY] Shared state | {status} | {len(failures)} previously passing cases failed", flush=True)
+        return [compact_failed_case(case) for case in failures[:3]]
+
     def scheduled_check(step, reuse, failed_case=None):
         """Advance through green focused checks without asking the model to verify again."""
         last_trial = None
@@ -690,14 +736,22 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                                 except (OSError, ValueError):
                                     verified_full_snapshot = None
                                 audit = build_contract_audit(output, contracts, manifest)
-                                has_gaps = bool(audit["uncovered_requirements"]
-                                                or audit["uncovered_scenarios"] or audit["hygiene_warnings"])
                                 audit_budget_ok = (
                                     (step + 2 <= hard_step_limit)
                                     and (not math.isfinite(deadline) or (deadline - monotonic()) >= 240)
                                 )
+                                if verified_full_snapshot is not None:
+                                    shared_failures = replay_shared_state(
+                                        step, evidence, current_build, audit_budget_ok and not contract_audit_done)
+                                    shared_checks = report.get("shared_state_checks", [])
+                                    if shared_checks and shared_checks[-1]["status"] == "TEST_SUITE_CHANGED":
+                                        status, verified = "TEST_SUITE_CHANGED", False
+                                    if shared_failures:
+                                        audit["shared_state_failures"] = shared_failures
+                                has_gaps = any(audit.get(key) for key in ("uncovered_requirements", "uncovered_scenarios",
+                                                                        "hygiene_warnings", "shared_state_failures"))
                                 if (not contract_audit_done and verified_full_snapshot is not None
-                                        and has_gaps and audit_budget_ok):
+                                        and status != "TEST_SUITE_CHANGED" and has_gaps and audit_budget_ok):
                                     contract_audit_done = True
                                     result["contract_audit"] = audit
                                     report["contract_audit"] = audit
@@ -779,6 +833,10 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                                 "unchecked_ui_declarations (role, accessible name, and container ownership), "
                                 "resolve any hygiene_warnings, and confirm stateful workflows, validation alerts, "
                                 "and reload persistence. Then call verify once to finalize."
+                                + (" Shared-state findings use the same cases with prior-case data retained. "
+                                   "Check whether each scenario permits that starting state, and repair confirmed "
+                                   "application failures without changing the frozen tests."
+                                   if contract_audit.get("shared_state_failures") else "")
                             ),
                         }
                     observation = {**observation, "result": model_feedback}

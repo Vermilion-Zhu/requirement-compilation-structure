@@ -1193,6 +1193,75 @@ description: 'Show "Saved"(role=status) with "Undo"(role=button).'
         self.assertIn("at tail:1", first_msg)
         self.assertNotIn("stack", feedback["failed_cases"][0]["errors"][0])
 
+    def test_shared_state_audit_replays_frozen_cases_and_reports_state_dependent_failure(self):
+        (self.input / "requirements.yaml").write_text("id: R\ndescription: Show saved records\n", encoding="utf-8")
+        directory = self.root / "acceptance"
+        cases = compile_plan(self.input, directory, {"cases": [
+            {"requirement_id": "R", "source": "requirements.yaml#/description", "title": title,
+             "steps": [{"op": "goto", "url": "/"}, {"op": "expect", "check": "visible", "target": {"text": title}}]}
+            for title in ("Saved records", "Workspace identity")
+        ]})["cases"]
+        cli = self.root / "node_modules/@playwright/test/cli.js"
+        cli.parent.mkdir(parents=True)
+        cli.write_text("// stub", encoding="utf-8")
+        suite = BrowserSuite(directory, cli)
+        def build_artifacts(root):
+            for artifact in ("frontend/dist/index.html", "backend/dist/server.js"):
+                path = root / artifact
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("// intentionally minimal build artifact", encoding="utf-8")
+
+        passing = {"passed": True, "build": True, "health": True, "page": True,
+                   "acceptance": {"kind": "ACCEPTANCE_PASSED", "stats": {"duration": 10000},
+                                  "cases": [{**case, "status": "PASSED"} for case in cases],
+                                  "requirements": {"R": {"status": "PASSED"}}}}
+        failing = {**passing, "passed": False, "acceptance": {
+            "kind": "ASSERTION_FAILURE", "cases": [
+                {**cases[0], "status": "PASSED"},
+                {**cases[1], "status": "FAILED", "plan_failure": {"step": {"number": 2, "op": "expect"}},
+                 "errors": [{"message": "Strict lookup matched two workspace identities"}]},
+            ],
+        }}
+        verify = {"tool": "verify"}
+        replies = [{"actions": [verify]}, {"actions": [
+            {"tool": "write", "path": "frontend/src/workspace.ts", "content": "export const scoped = true;"},
+            verify,
+        ]}]
+        checks = iter((passing, failing, passing, passing))
+
+        def startup(root, _timeout, *, acceptance, **_):
+            if acceptance is suite:
+                build_artifacts(root)
+            return copy.deepcopy(next(checks))
+
+        with patch("infrastructure.react_agent.runner.startup_check", side_effect=startup) as check:
+            model, report = self.run_agent(replies, acceptance=suite, max_steps=4)
+        self.assertEqual(check.call_count, 4)
+        self.assertIs(check.call_args_list[0].kwargs["acceptance"], suite)
+        self.assertIs(check.call_args_list[2].kwargs["acceptance"], suite)
+        self.assertFalse(hasattr(check.call_args_list[1].kwargs["acceptance"], "for_application"))
+        self.assertFalse(hasattr(check.call_args_list[3].kwargs["acceptance"], "for_application"))
+        feedback = json.loads(model.requests[1][-1]["content"])["observations"][-1]["result"]
+        self.assertEqual(feedback["status"], "CONTRACT_AUDIT_REQUIRED")
+        findings = feedback["contract_audit"]["shared_state_failures"]
+        self.assertEqual([case["title"] for case in findings], ["R / Workspace identity"])
+        self.assertIn("Strict lookup matched two", findings[0]["errors"][0]["message"])
+        self.assertEqual([result["status"] for result in report["shared_state_checks"]],
+                         ["ASSERTION_FAILURE", "ACCEPTANCE_PASSED"])
+        self.assertTrue(report["behavior_verified"])
+
+        for shared_result, expected_calls in ((failing, 3), ({"passed": False, "stage": "startup"}, 2)):
+            with self.subTest(shared_result=shared_result.get("stage", "unchanged")):
+                self.output = self.root / f"shared-{expected_calls}"
+                checks = iter((passing, shared_result, passing))
+                with patch("infrastructure.react_agent.runner.startup_check", side_effect=startup) as check:
+                    model, report = self.run_agent([{"actions": [verify]}] * 2, acceptance=suite, max_steps=4)
+                self.assertEqual(check.call_count, expected_calls)
+                self.assertEqual(len(model.requests), expected_calls - 1)
+                self.assertEqual(len(report["shared_state_checks"]), 1)
+                self.assertEqual(report["status"], "ACCEPTANCE_PASSED")
+                self.assertTrue(report["behavior_verified"])
+
     def test_contract_completeness_gate_audits_gaps_and_restores_verified_snapshot_on_regression(self):
         (self.input / "requirements.yaml").write_text(
             'id: ROOT\nchildren:\n- id: R1\n  description: \'Show "Header"(role=region) and "Export"(role=button).\'\n'
