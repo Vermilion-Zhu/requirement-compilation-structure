@@ -805,6 +805,56 @@ children:
         self.assertTrue(report["behavior_verified"])
 
     @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
+    def test_initial_sample_reports_other_branches_after_two_failures(self):
+        requirements = "id: ROOT\ndescription: Sample independent workflows\nchildren:\n"
+        requirements += "".join(f"- id: R{branch}\n  description: Show heading {branch}\n"
+                                for branch in range(3))
+        (self.input / "requirements.yaml").write_text(requirements, encoding="utf-8")
+        directory = self.root / "acceptance"
+        cases = [
+            {"requirement_id": f"R{branch}", "title": f"Heading {branch} variant {variant}",
+             "source": f"requirements.yaml#/children/{branch}/description",
+             "steps": [{"op": "goto", "url": "/"},
+                       {"op": "expect", "check": "visible", "target": {"role": "heading", "name": f"Expected {branch}"}}]}
+            for branch in range(3) for variant in range(5)
+        ]
+        compile_plan(self.input, directory, {"cases": cases})
+        suite = BrowserSuite(directory, Path(os.environ["REACT_PLAYWRIGHT_CLI"]),
+                             channel=os.environ.get("REACT_BROWSER_CHANNEL"))
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b"<h1>Overview</h1>")
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                def check(_root, timeout, *, selection=None, exhaustive=False, **_):
+                    outcome = suite(f"http://127.0.0.1:{server.server_port}", self.root / "browser", min(60, timeout),
+                                    selection=selection, exhaustive=exhaustive)
+                    return {"passed": outcome["passed"], "build": True, "health": True, "page": True,
+                            "acceptance": outcome}
+
+                replies = [{"actions": [{"tool": "verify"}]}, {"actions": [{"tool": "read", "path": "package.json"}]}]
+                with patch("infrastructure.react_agent.runner.startup_check", side_effect=check):
+                    model, report = self.run_agent(replies, acceptance=suite, max_steps=2)
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+        sample, = report["verification_schedule"]
+        self.assertEqual((sample["mode"], sample["executed"], sample["selected"]), ("sample", 3, 3))
+        feedback = json.loads(model.requests[1][-1]["content"])["observations"][0]["result"]
+        self.assertEqual([case["requirement_ids"] for case in feedback["failed_cases"]], [["R0"], ["R1"], ["R2"]])
+        self.assertFalse(report["behavior_verified"])
+
+    @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
     def test_browser_repair_trial_restores_a_view_after_a_real_guard_regression(self):
         (self.input / "requirements.yaml").write_text("id: R\ndescription: Show two headings\n", encoding="utf-8")
         directory = self.root / "acceptance"

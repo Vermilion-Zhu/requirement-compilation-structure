@@ -499,7 +499,8 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
             if remaining <= 0:
                 return {"passed": False, "stage": "budget", "error": "Time budget exhausted before verification"}
             exhaustive = mode == "full" and any(schedule.exhausted(tag) for tag in schedule.history)
-            options = {"exhaustive": True} if exhaustive else {}
+            # Let every selected branch contribute evidence before choosing the first repair.
+            options = {"exhaustive": True} if exhaustive or mode == "sample" else {}
             result = startup_check(output, remaining, acceptance=acceptance, reuse_build=reuse, selection=tags, **options)
             evidence = result.get("acceptance", {})
             if checking_trial:
