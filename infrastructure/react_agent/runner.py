@@ -259,6 +259,7 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
     if checker is None and isinstance(acceptance, BrowserSuite) and acceptance.selectable_cases:
         schedule = AcceptanceSchedule(acceptance.selectable_cases)
     manifest = getattr(acceptance, "manifest", None)
+    frozen_acceptance = {"available": acceptance is not None, "run_via": "verify"}
     uncovered_requirements = set()
     resolved_names = {}
     if isinstance(manifest, dict):
@@ -267,6 +268,13 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
             raise ValueError("Acceptance suite was compiled for different requirements")
         uncovered_requirements.update(manifest.get("uncovered_requirements") or [])
         resolved_names = manifest.get("resolved_accessible_names", {})
+        uncovered = set(manifest.get("uncovered_scenarios") or [])
+        by_requirement = {}
+        for source, requirement_id in contracts["scenario_sources"].items():
+            if source in uncovered:
+                by_requirement.setdefault(requirement_id, []).append(source)
+        if by_requirement:
+            frozen_acceptance["uncovered_by_requirement"] = by_requirement
     impact_declarations = [
         {**item, "resolved_accessible_name": resolved_names[item["id"]]} if item["id"] in resolved_names else item
         for item in contracts["ui_declarations"]
@@ -314,7 +322,7 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
         "requirement_contracts": contracts, "application_root": str(output),
         "input_root": "input/", "platform": sys.platform,
         "budget": {"max_steps": max_steps, "initial_steps": initial_steps, "seconds": time_budget},
-        "frozen_acceptance": {"available": acceptance is not None, "run_via": "verify"},
+        "frozen_acceptance": frozen_acceptance,
         "runtime_tools": {"node": shutil.which("node"), "npm": shutil.which("npm"),
             "playwright_module": playwright_module,
             "browser_executable": next((str(path) for path in (

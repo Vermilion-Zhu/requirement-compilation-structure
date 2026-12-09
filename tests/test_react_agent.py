@@ -1231,6 +1231,9 @@ description: 'Show "Saved"(role=status) with "Undo"(role=button).'
                        side_effect=[copy.deepcopy(passing), copy.deepcopy(passing)]) as check:
                 model, report = self.run_agent(replies, acceptance=suite, max_steps=8)
             self.assertEqual(check.call_count, 2)
+            handoff = json.loads(model.requests[0][0]["content"])["frozen_acceptance"]
+            self.assertEqual(handoff["uncovered_by_requirement"], {"R2": ["requirements.yaml#/children/1"]})
+            self.assertNotIn("R1", handoff["uncovered_by_requirement"])
             obs = json.loads(model.requests[1][-1]["content"])["observations"][-1]["result"]
             self.assertEqual(obs["status"], "CONTRACT_AUDIT_REQUIRED")
             self.assertEqual(obs["contract_audit"]["uncovered_requirements"], ["R2"])

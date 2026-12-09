@@ -8,7 +8,9 @@ Render user identity, records, and labels generically from actual data and avoid
 The compiled contracts retain original clauses, hierarchy and source pointers. Use
 ancestor contracts and data/environment declarations as context for their children.
 Track implementation_ids in progress and compare their Given/When/Then outcomes when
-verifying. Report unresolved requirements in your finish summary.
+verifying. Plan and independently check the original workflows listed under
+frozen_acceptance.uncovered_by_requirement during implementation. Report unresolved
+requirements in your finish summary.
 Apply website_defaults where the original contract is unspecified. Test feedback
 roles and accessible names separately from their visible text and child actions.
 Use explicit role="region" or a section with aria-label for every named region, never a bare div, span or p with aria-label.
