@@ -32,6 +32,12 @@ NAMED_RECORDS = re.compile(
 )
 CONTAINER_ROLES = {"status", "alert", "dialog", "form", "navigation", "menu", "region", "group", "list", "listitem", "row"}
 NAVIGATION_ACTIONS = {"button", "link", "tab", "menuitem", "menuitemcheckbox", "menuitemradio"}
+UNNAMED_NAVIGATION = re.compile(
+    r"\s+(?:in|within|inside)\s+(?:(?:the|a|an)\s+)?"
+    r"(?:(?:main|primary|global|site|header|top)\s+)?navigation(?:\s+bar)?"
+    r"(?=\s*(?:[.,;]|$)|\s+(?:opens?|shows?|displays?|links?|leads?|navigates?|returns?)\b)",
+    re.I,
+)
 UNANNOTATED_MENU_ITEM = r'(?:[A-Z][\w /&-]*|["“`][^"”`\n]+["”`])'
 UNQUOTED_STOPWORDS = (
     r"(?:and|or|when|where|if|that|which|whose|is|are|has|have|must|can|may|should)\b"
@@ -80,6 +86,7 @@ def ui_declarations(contracts: list[dict]) -> list[dict]:
     declarations = []
     identities = {}
     edges = {}
+    unnamed_navigation = {}
     view_edges = {}
     table_columns = {}
     named_records = []
@@ -134,6 +141,11 @@ def ui_declarations(contracts: list[dict]) -> list[dict]:
                             declaration["default_source"] = "website_defaults.feedback_names"
                         declarations.append(declaration)
                         identities[identity] = declaration
+                    if role in NAVIGATION_ACTIONS and (owner := UNNAMED_NAVIGATION.match(text, match.end())):
+                        unnamed_navigation.setdefault(declaration["id"], {
+                            "container_role": "navigation", "container_source": pointer,
+                            "container_evidence": text[match.start():owner.end()],
+                        })
                     if role == "navigation" and (items := BARE_NAVIGATION_ACTIONS.match(text, match.end())):
                         actions = declaration.setdefault("navigation_actions", {})
                         names = re.sub(r' (?:views|actions)$', '', items["names"])
@@ -248,6 +260,8 @@ def ui_declarations(contracts: list[dict]) -> list[dict]:
         elif len(edges.get(child, {})) > 1:
             declaration["container_options"] = [
                 {"container": option, **evidence} for option, evidence in edges[child].items() if option != child]
+        elif child not in edges and child in unnamed_navigation:
+            declaration.update(unnamed_navigation[child])
     return declarations
 
 

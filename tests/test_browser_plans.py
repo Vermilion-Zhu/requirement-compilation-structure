@@ -19,6 +19,42 @@ from infrastructure.react_agent.verification import BrowserSuite, verification_f
 
 
 class BrowserPlans(unittest.TestCase):
+    def test_explicit_unnamed_navigation_owns_its_action(self):
+        link = {"role": "link", "name": "Open account"}
+        raw, contracts, plan = self.scoped_plan(
+            'Clicking "Open account"(role=link) in navigation opens the account form. '
+            'The form also has a "Submit"(role=button) action.',
+            [{"op": "click", "target": link},
+             {"op": "expect", "check": "visible", "target": {"role": "button", "name": "Submit"}}],
+        )
+        [case] = validate_plan(raw, contracts, plan, _annotate_scope=True)
+        step = case["steps"][1]
+        self.assertEqual(step["target"]["within"], {"role": "navigation"})
+        self.assertEqual(step["scope_source"], "requirements.yaml#/description")
+        self.assertNotIn("within", case["steps"][2]["target"])
+
+        link["within"] = {"role": "banner"}
+        with self.assertRaisesRegex(ValueError, "inside navigation"):
+            validate_plan(raw, contracts, plan)
+
+    def test_explicit_navigation_action_cannot_be_replaced_with_goto(self):
+        requirements = {"id": "R", "description": 'Clicking "Open account"(role=link) in navigation opens the form.',
+                        "scenarios": [{"id": "S", "steps": [{"When": "Click the Open account navigation link.",
+                                                              "Then": "The account form is visible."}]}]}
+        (self.input / "requirements.yaml").write_text(yaml.safe_dump(requirements), encoding="utf8")
+        raw, contracts = compile_requirements(self.input)
+        case = self.plan()["cases"][0]
+        case.update(source="requirements.yaml#/scenarios/0", steps=[
+            {"op": "goto", "url": "/account"},
+            {"op": "expect", "check": "visible", "target": {"text": "The account form"}},
+        ])
+        with self.assertRaisesRegex(ValueError, "must click.*Open account"):
+            validate_plan(raw, contracts, {"cases": [case]})
+        case["steps"][0]["url"] = "/"
+        case["steps"].insert(1, {"op": "click", "target": {"role": "link", "name": "Open account"}})
+        [case] = validate_plan(raw, contracts, {"cases": [case]})
+        self.assertEqual(case["steps"][1]["target"]["within"], {"role": "navigation"})
+
     def scoped_plan(self, text, steps):
         (self.input / "requirements.yaml").write_text(yaml.safe_dump({"id": "R", "description": text}), encoding="utf8")
         raw, contracts = compile_requirements(self.input)

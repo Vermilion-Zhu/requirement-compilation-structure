@@ -62,7 +62,7 @@ Apply website_defaults to properties the original source leaves unspecified, inc
 After asynchronous submissions, assert the original success state before continuing navigation.
 Click the dialog's close or submit control and assert the dialog is hidden when the workflow closes it.
 Target declared named regions directly by role and name or declaration, without using loose ancestor text.
-Scope clicks on global navigation links to the primary navigation landmark, even on detail pages.
+Scope global navigation links to their owning navigation landmark. Use role-only scope if the source gives no name.
 When two named navigation areas offer the same action, use within to select the one
 in the scenario. Keep actions in a named region when the scenario places them there.
 Keep prose-declared named amount regions in the row or panel they belong to.
@@ -300,15 +300,10 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                 key = (declaration["requirement_id"], role, label)
                 literals.setdefault(key, []).append(declaration)
 
-    def scope_owners(scope, owners):
-        """Match only source-linked owners actually named by the locator chain."""
-        matches = set()
+    def scope_chain(scope):
         seen = set()
         while isinstance(scope, dict):
-            uid = scope.get("declaration")
-            identity = scope_identity(scope) if uid is None else None
-            matches.update(owner["id"] for owner in owners
-                           if uid == owner["id"] or identity == (owner["role"], declared_name(owner)))
+            yield scope
             if "within" in scope:
                 scope = scope["within"]
             else:
@@ -318,7 +313,34 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                     break
                 seen.add(parent)
                 scope = {"declaration": parent}
+
+    def scope_owners(scope, owners):
+        """Match only source-linked owners actually named by the locator chain."""
+        matches = set()
+        for target_scope in scope_chain(scope):
+            uid = target_scope.get("declaration")
+            identity = scope_identity(target_scope) if uid is None else None
+            matches.update(owner["id"] for owner in owners
+                           if uid == owner["id"] or identity == (owner["role"], declared_name(owner)))
         return matches
+
+    def bind_unnamed_container(selector, rid, location):
+        if not isinstance(selector, dict):
+            return None
+        declaration = referenced_declaration(selector)
+        role, name = selector.get("role"), selector.get("name")
+        if declaration is None and isinstance(role, str) and isinstance(name, str):
+            candidates = literals.get((rid, playwright_role(role), name), [])
+            if len(candidates) == 1:
+                declaration = candidates[0]
+        if not declaration or not (owner_role := declaration.get("container_role")):
+            return None
+        scope = selector.setdefault("within", {"role": owner_role})
+        if not any((referenced_declaration(parent) or {}).get("role", parent.get("role")) == owner_role
+                   for parent in scope_chain(scope)):
+            raise ValueError(f"{location}: {declared_name(declaration)!r} belongs inside {owner_role}. "
+                             f"Use within for the container required by {declaration['container_source']}.")
+        return declaration["container_source"]
 
     def related_requirement(first_id, second_id):
         if first_id == second_id:
@@ -399,6 +421,23 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
         if declaration:
             return declared_name(declaration) if declaration["role"] in {"link", "button"} else None
         return target.get("name") if target.get("role") in ("link", "button") else None
+
+    def required_navigation_clicks(scenario_id, rid):
+        """Require an explicit navigation action before accepting a plan for that scenario."""
+        scenario = resolve_source(raw, scenario_id)
+        clauses = scenario.get("steps", []) if isinstance(scenario, dict) else []
+        directives = [step["When"] for step in clauses if isinstance(step, dict)
+                      and isinstance(step.get("When"), str)] if isinstance(clauses, list) else []
+        clicks = set()
+        for (requirement, role, name), candidates in literals.items():
+            if requirement != rid or role not in {"button", "link"} or len(candidates) != 1:
+                continue
+            if candidates[0].get("container_role") != "navigation":
+                continue
+            directive = rf'^\s*Click\s+(?:the\s+)?["“`]?{re.escape(name)}["”`]?\s+navigation\s+{role}\b'
+            if any(re.match(directive, text, re.I) for text in directives):
+                clicks.add(name)
+        return clicks
 
     def source_exclusions(scenario_id, targeted_labels):
         """Read only explicit parent-scoped exclusions in the scenario's expected outcomes."""
@@ -634,6 +673,7 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
         exclusions = source_exclusions(scenario_id, targeted_labels)
         action_scopes = explicit_action_scopes(scenario_id)
         actions = [action_name(step) for step in steps] if action_scopes else []
+        navigation_clicks = required_navigation_clicks(scenario_id, case["requirement_id"])
         for index, step in enumerate(steps, 1):
             operation = step.get("op") if isinstance(step, dict) else None
             if not isinstance(operation, str) or operation not in ACTIONS:
@@ -696,8 +736,14 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                             and selector.get("role") == "generic" and isinstance(selector.get("name"), str)
                             and (rid, selector["name"]) in named_amounts):
                         selector["role"] = "region"
+                    checks_entry = operation == "click" or (operation == "expect" and step.get("check") == "visible")
+                    if checks_entry:
+                        owner_source = bind_unnamed_container(selector, rid, f"{scenario_id}, step {index}")
+                        scope_source = scope_source or owner_source
+                        if owner_source and operation == "click":
+                            navigation_clicks.discard(action_name(step))
                     references = target(selector, variables, used, rid, location=f"step {index}: target")
-                    if operation == "click" or (operation == "expect" and step.get("check") == "visible"):
+                    if checks_entry:
                         role = scoped_navigation(selector, rid, f"{scenario_id}, step {index}")
                         if role and _annotate_scope:
                             step["navigation_role"] = role
@@ -802,6 +848,9 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                 step["scope_source"] = scope_source
         if not assertions:
             raise ValueError("Each case needs an executable assertion")
+        if navigation_clicks:
+            raise ValueError(f"{scenario_id}: the test must click the navigation control named in the When clause: "
+                             + ", ".join(sorted(navigation_clicks)) + ". Opening its URL is insufficient.")
         case["ui_checks"] = sorted(used)
     if require_coverage:
         missing_requirements = known - {case["requirement_id"] for case in cases}
