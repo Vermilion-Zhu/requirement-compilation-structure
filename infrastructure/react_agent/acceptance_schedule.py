@@ -6,6 +6,7 @@ UI_LABEL_FIELDS = ("label", "resolved_accessible_name", "default_accessible_name
 class AcceptanceSchedule:
     batch_size = 12
     repair_limit = 6
+    max_consecutive_rollbacks = 4
 
     def __init__(self, cases: list[dict]):
         self.cases = {case["selection_tag"]: case for case in cases}
@@ -16,10 +17,21 @@ class AcceptanceSchedule:
     def case_history(self, tag: str) -> dict:
         case = self.cases[tag]
         return self.history.setdefault(tag, {"case": case["title"], "scenario_id": case["scenario_id"],
-                                             "repair_rounds": 0, "failed_checks": 0})
+                                             "repair_rounds": 0, "failed_checks": 0, "consecutive_rollbacks": 0})
+
+    def record_trial(self, tag: str, outcome: str) -> None:
+        if tag not in self.cases:
+            return
+        history = self.case_history(tag)
+        if outcome == "rolled_back":
+            history["consecutive_rollbacks"] = history.get("consecutive_rollbacks", 0) + 1
+        else:
+            history["consecutive_rollbacks"] = 0
 
     def exhausted(self, tag: str) -> bool:
-        return self.history.get(tag, {}).get("repair_rounds", 0) >= self.repair_limit
+        history = self.history.get(tag, {})
+        return (history.get("repair_rounds", 0) >= self.repair_limit
+                or history.get("consecutive_rollbacks", 0) >= self.max_consecutive_rollbacks)
 
     def deferred(self) -> list[str]:
         return [tag for tag in self.failed if self.exhausted(tag)]
@@ -105,6 +117,7 @@ class AcceptanceSchedule:
                 self.failed.pop(tag, None)
                 if tag in self.history:
                     self.history[tag]["last_status"] = status
+                    self.history[tag]["consecutive_rollbacks"] = 0
                 continue
             self.failed[tag] = None
             history = self.case_history(tag)

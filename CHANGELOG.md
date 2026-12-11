@@ -1,5 +1,14 @@
 # Requirement Compilation Agent — 整合说明
 
+## Lite 14a 候选 · 2026-12-11
+
+- 基于 Lite 13e（`6a9e30f`，已含 13b 首轮全抽样执行、13c 未编译场景首轮交接、13d 共享库回放与 13e 未命名导航归属校验），面向全量八项任务（六项公开常规 + 两项高测试密度盲测）完成通用架构整合，零任务特判。
+- 测试计划与高密度拆分：散文无显式 `scenarios` 模块在 `partition_contracts` 中按至少 2 场景权重分批，并在计划编译提示中对无显式场景或复合规则模块生成 2–3 条独立职责用例（持久化正向、派生/公式/状态更新、校验拒绝/越权不变）；运行步数预算按 `effective_scenarios` 自适应对齐。
+- 运行时与测试 DSL 整合：合入 `12c` 区域语义局部归因（裸 `div` 命名区域仅阻断所属或引用用例，无关用例记入 `arc-dom-warning` 并在终审汇总）、`12d` 整数基线差值（`remember_number` + `number_delta` 校验 `baseline±N` 与恢复）、`12f` 视口与键盘焦点（`viewport`、`in_viewport`、`focused`）；统一 `combobox` 在 `fill` 与 `select_option` 下对原生 `<select>`、可编辑 `<input role="combobox">` 与自定义非编辑触发器 + `role="option"` 的双向兼容。
+- 稳态双边界终审与共享库子集回放：`replay_shared_state` 在存在至少 2 条已通过用例时按已通过子集执行单库连续回放（不再因存在少量延后用例而整体跳过）；在 `ACCEPTANCE_PASSED` 与存在实际缺口（未覆盖需求/场景、共享库失败、DOM 告警）的 `VERIFICATION_STALLED` 双稳态边界激活一次 `CONTRACT_AUDIT_REQUIRED`，配套预置免配置 Node + Playwright 探针底座 `scripts/_arc_oracle_harness.mjs` 与 `baseline_passing <= candidate_passing` 单调通过集回滚护盾。
+- 修复调度与回滚反馈：合入 `13f` 守卫回滚诊断反馈（目标失败步推进但守卫回归时保留进展定位并明确指出被破坏守卫），并在保持原版 FIFO 调度与 `repair_limit = 6` 的前提下新增连续 4 次 `rolled_back` 自动延后上限（历史 30+ 归档包回放零误伤有效救援）。
+- 生成侧通用规范增强：补充领域引擎（公式求值、排序筛选、透视聚合、状态机权限）真实计算要求、原生 `<select>` / `<input type="radio|checkbox">` 优先、输入框点击展开选择器兼容，以及共享库跨会话按用户隔离与重名记录更新/去重守卫。离线 192 项回归、8 项实机 Edge 浏览器回归与六套公开规格（514 场景 / 500 历史用例）核验通过，平台八项实测成绩待验证。
+
 ## Lite 13e 候选 · 2026-12-10
 
 - 保留原文明示操作位于未命名导航的证据，并用现有 `within` 执行作用域校验。原场景明确要求点击该导航控件时，测试计划必须实际执行点击。

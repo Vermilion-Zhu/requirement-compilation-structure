@@ -104,3 +104,25 @@ class AcceptanceScheduleTests(unittest.TestCase):
         self.assertEqual(schedule.history, {})
         self.assertEqual(schedule.seen, set())
         self.assertIsNone(schedule.begin_repair())
+
+    def test_consecutive_rollbacks_defer_at_four_and_reset_on_progress(self):
+        schedule = self.make_schedule(2)
+        tag = "@arc-case0"
+        self.observe(schedule, tag)
+        for _ in range(3):
+            schedule.begin_repair()
+            schedule.record_trial(tag, "rolled_back")
+        self.assertFalse(schedule.exhausted(tag))
+        schedule.begin_repair()
+        schedule.record_trial(tag, "progress")
+        self.assertFalse(schedule.exhausted(tag))
+        self.assertEqual(schedule.history[tag]["consecutive_rollbacks"], 0)
+        self.observe(schedule, tag, status="PASSED", kind="ACCEPTANCE_PASSED")
+
+        other = "@arc-case1"
+        self.observe(schedule, other)
+        for _ in range(4):
+            schedule.begin_repair()
+            schedule.record_trial(other, "rolled_back")
+        self.assertTrue(schedule.exhausted(other))
+        self.assertEqual(schedule.deferred(), [other])

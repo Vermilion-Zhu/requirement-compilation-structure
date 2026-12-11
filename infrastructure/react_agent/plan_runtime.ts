@@ -4,11 +4,11 @@ import { randomUUID } from "node:crypto";
 type Target = { role?: string; name?: string; text?: string; declaration?: string; within?: Target;
   bindings?: Record<string, string>; record?: true | { column: string; value: string } | { text: string } };
 type Step = { op: string; target?: Target; value?: string | number | string[]; key?: string; url?: string; actor?: string;
-  check?: string; items?: Target | Target[];
+  check?: string; items?: Target | Target[]; width?: number; height?: number;
   scope_source?: string; navigation_role?: "button" | "link" | "either";
   unique_destination?: boolean;
   comparison?: "members" | "ordered" | "nondecreasing" | "nonincreasing" };
-type Declaration = { id: string; role: string; label: string; container?: string;
+type Declaration = { id: string; requirement_id: string; role: string; label: string; container?: string;
   default_accessible_name?: string; resolved_accessible_name?: string; role_alternatives?: string[]; template?: boolean;
   prose_region?: boolean };
 export type CasePlan = { requirement_id: string; title: string; source: string; selection_tag: string;
@@ -216,10 +216,20 @@ async function checkNumericOrder(items: Locator, ascending: boolean): Promise<vo
     .toMatchObject({ enoughAmounts: true, ordered: true });
 }
 
-type DomHygieneLabels = { regionOnlyLabels: string[]; allowedDualLabels: string[] };
+async function visibleInteger(target: Locator): Promise<number | null> {
+  const texts = await target.filter({ visible: true }).allInnerTexts();
+  if (texts.length !== 1) return null;
+  const text = texts[0].trim();
+  if (!/^[+\-−]?(?:\d{1,3}(?:,\d{3})+|\d+)$/.test(text)) return null;
+  const value = Number(text.replaceAll(",", "").replace("−", "-"));
+  return Number.isSafeInteger(value) ? value : null;
+}
 
-async function findDomHygieneIssue(page: Page, labels: DomHygieneLabels): Promise<string | null> {
-  return await page.evaluate(({ regionOnlyLabels, allowedDualLabels }) => {
+type DomHygieneLabels = { regionOnlyLabels: string[]; requiredRegionLabels: string[]; allowedDualLabels: string[] };
+
+async function inspectDomHygiene(page: Page, labels: DomHygieneLabels) {
+  return await page.evaluate(({ regionOnlyLabels, requiredRegionLabels, allowedDualLabels }) => {
+    let warning: string | undefined;
     const isVisible = (element: Element) => {
       if (element.closest('[aria-hidden="true"]')) return false;
       const { width, height } = element.getBoundingClientRect();
@@ -229,6 +239,7 @@ async function findDomHygieneIssue(page: Page, labels: DomHygieneLabels): Promis
     };
     if (regionOnlyLabels.length) {
       const names = new Set(regionOnlyLabels);
+      const required = new Set(requiredRegionLabels);
       const validRegions = new Set<string>();
       for (const element of document.querySelectorAll('section[aria-label], [role="region"][aria-label]')) {
         const label = element.getAttribute("aria-label")!.trim();
@@ -238,7 +249,9 @@ async function findDomHygieneIssue(page: Page, labels: DomHygieneLabels): Promis
         const label = element.getAttribute("aria-label")!.trim();
         if (!names.has(label) || validRegions.has(label)) continue;
         if (isVisible(element)) {
-          return `Declared region "${label}" appears on a visible <${element.localName}> without a role. Add role="region" or use a <section> with aria-label.`;
+          const issue = `Declared region "${label}" appears on a visible <${element.localName}> without a role. Add role="region" or use a <section> with aria-label.`;
+          if (required.has(label)) return { error: issue, warning };
+          warning ??= issue;
         }
       }
     }
@@ -259,12 +272,12 @@ async function findDomHygieneIssue(page: Page, labels: DomHygieneLabels): Promis
         if (!ancestor.matches(containerSelector)) continue;
         const label = ancestor.getAttribute("aria-label")!.trim();
         if (label && fieldLabels.has(label) && !allowed.has(label)) {
-          return `Container <${ancestor.localName}> and form control <${control.localName}> share the label "${label}".`;
+          return { error: `Container <${ancestor.localName}> and form control <${control.localName}> share the label "${label}".`, warning };
         }
       }
     }
 
-    return null;
+    return { error: null, warning };
   }, labels);
 }
 
@@ -275,21 +288,63 @@ function pagePath(page: Page): string {
 }
 
 function describeStep(step: Step, index: number) {
-  const { op, target, check, key, items, comparison, actor, scope_source, navigation_role, url } = step;
+  const { op, target, check, key, items, comparison, actor, scope_source, navigation_role, url, width, height } = step;
   const expected = op === "expect" && !Array.isArray(step.value) ? step.value : undefined;
   const value = typeof expected === "string" ? expected.slice(0, 240) : expected;
-  return { number: index + 1, op, target, check, key, items, comparison, actor, scope_source, navigation_role, url, value };
+  return { number: index + 1, op, target, check, key, items, comparison, actor, scope_source, navigation_role, url, width, height, value };
+}
+
+async function selectControlOption(page: Page, locator: Locator, text: string, openOnCustom = true): Promise<void> {
+  await expect(locator).toHaveCount(1);
+  const match = await locator.evaluate((element, target) => {
+    if (element instanceof HTMLSelectElement) {
+      const options = [...element.options];
+      const byLabel = options.find(opt => opt.label.trim() === target.trim());
+      if (byLabel) return { kind: "select", byLabel: byLabel.label };
+      const byText = options.find(opt => opt.text.trim() === target.trim());
+      if (byText) return { kind: "select", byLabel: byText.text };
+      return { kind: "select", value: target };
+    }
+    if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement || (element as HTMLElement).isContentEditable) {
+      return { kind: "input" };
+    }
+    return { kind: "custom" };
+  }, text);
+  if (match.kind === "select") {
+    if (match.byLabel !== undefined) await locator.selectOption({ label: match.byLabel });
+    else await locator.selectOption(match.value!);
+    return;
+  }
+  if (openOnCustom || match.kind === "custom") {
+    await locator.click();
+    const option = page.getByRole("option", { name: text, exact: true }).filter({ visible: true }).first();
+    if (await option.count() > 0) {
+      await option.click();
+      return;
+    }
+  }
+  if (match.kind === "input") {
+    await locator.fill(text);
+    return;
+  }
+  await page.getByRole("option", { name: text, exact: true }).click();
 }
 
 async function fillGridOrControl(page: Page, locator: Locator, text: string): Promise<void> {
   await expect(locator).toHaveCount(1);
   const cellKind = await locator.evaluate(element => {
+    if (element instanceof HTMLSelectElement) return "select";
     if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement ||
-        element instanceof HTMLSelectElement || (element as HTMLElement).isContentEditable) {
+        (element as HTMLElement).isContentEditable) {
       return "direct";
     }
+    if (element.getAttribute("role")?.toLowerCase() === "combobox") return "combobox";
     return element.matches('[role="gridcell"],[role="cell"],td,th') ? "cell" : "other";
   });
+  if (cellKind === "select" || cellKind === "combobox") {
+    await selectControlOption(page, locator, text, cellKind === "combobox");
+    return;
+  }
   if (cellKind !== "cell") {
     await locator.fill(text);
     return;
@@ -365,7 +420,7 @@ async function pressGridOrControl(page: Page, locator: Locator, key: string): Pr
 }
 
 async function executeStep(page: Page, step: Step, variables: Record<string, string>,
-  declarations: Record<string, Declaration>, applicationURL?: string): Promise<void> {
+  declarations: Record<string, Declaration>, numbers: Map<string, number>, applicationURL?: string): Promise<void> {
   if (step.op === "goto") {
     const path = interpolate(step.url!, variables);
     await page.goto(applicationURL ? new URL(path, applicationURL).href : path);
@@ -373,6 +428,10 @@ async function executeStep(page: Page, step: Step, variables: Record<string, str
   }
   if (step.op === "reload") {
     await page.reload();
+    return;
+  }
+  if (step.op === "viewport") {
+    await page.setViewportSize({ width: step.width!, height: step.height! });
     return;
   }
   const value = typeof step.value === "string" ? interpolate(step.value, variables) : step.value;
@@ -415,9 +474,18 @@ async function executeStep(page: Page, step: Step, variables: Record<string, str
     case "hover": await locator.hover(); break;
     case "fill": await fillGridOrControl(page, locator, value as string); break;
     case "press": await pressGridOrControl(page, locator, value as string); break;
-    case "select_option": await locator.selectOption(value as string); break;
+    case "select_option": await selectControlOption(page, locator, value as string); break;
     case "check": await locator.check(); break;
     case "uncheck": await locator.uncheck(); break;
+    case "remember_number": {
+      await expect.poll(async () => {
+        const baseline = await visibleInteger(locator);
+        if (baseline === null) return false;
+        numbers.set(step.key!, baseline);
+        return true;
+      }, { message: `Expected one visible integer to remember as "${step.key}"` }).toBe(true);
+      break;
+    }
     case "expect": {
       const declaration = target.declaration ? declarations[target.declaration] : undefined;
       const expectedName = declaration?.resolved_accessible_name ?? declaration?.default_accessible_name;
@@ -425,7 +493,22 @@ async function executeStep(page: Page, step: Step, variables: Record<string, str
         await expect(locator).toHaveAccessibleName(declaredName(expectedName, variables, target.bindings));
       }
       switch (step.check) {
+        case "number_delta": {
+          const baseline = numbers.get(step.key!);
+          if (baseline === undefined) throw new Error(`Missing numeric baseline "${step.key}"`);
+          const expected = baseline + (value as number);
+          if (!Number.isSafeInteger(expected)) throw new Error(`Numeric comparison is outside the safe integer range`);
+          await expect.poll(() => visibleInteger(locator), {
+            message: `Expected displayed value ${expected} at offset ${value} from "${step.key}" (${baseline})`,
+          }).toBe(expected);
+          break;
+        }
         case "visible": await expect(locator).toBeVisible(); break;
+        case "focused": await expect(locator).toBeFocused(); break;
+        case "in_viewport":
+          await expect(locator).toBeVisible();
+          await expect(locator).toBeInViewport();
+          break;
         case "hidden": await expect(locator).toBeHidden(); break;
         case "count": await expect(locator).toHaveCount(value as number); break;
         case "text":
@@ -497,6 +580,8 @@ async function executeStep(page: Page, step: Step, variables: Record<string, str
 
 export async function execute(page: Page, plan: CasePlan, declarations: Record<string, Declaration>, applicationURL?: string): Promise<void> {
   const regionLabels = new Set<string>();
+  const requiredRegionLabels = new Set<string>();
+  const usedDeclarations = new Set(plan.ui_checks);
   const otherLabels = new Set<string>();
   const containerRoles = new Set(["region", "form", "dialog", "group", "navigation"]);
   const fieldRoles = new Set(["textbox", "searchbox", "combobox", "spinbutton", "listbox", "checkbox", "radio", "slider", "switch"]);
@@ -506,7 +591,12 @@ export async function execute(page: Page, plan: CasePlan, declarations: Record<s
     const label = (declaration.resolved_accessible_name ?? declaration.default_accessible_name ?? declaration.label).trim();
     if (!label || declaration.template || /[{}]/.test(label)) continue;
     if (declaration.role === "region") {
-      if (!declaration.prose_region) regionLabels.add(label);
+      if (!declaration.prose_region) {
+        regionLabels.add(label);
+        if (declaration.requirement_id === plan.requirement_id || usedDeclarations.has(declaration.id)) {
+          requiredRegionLabels.add(label);
+        }
+      }
     } else {
       otherLabels.add(label);
     }
@@ -515,6 +605,7 @@ export async function execute(page: Page, plan: CasePlan, declarations: Record<s
   }
   const hygieneLabels = {
     regionOnlyLabels: [...regionLabels].filter(label => !otherLabels.has(label)),
+    requiredRegionLabels: [...requiredRegionLabels],
     allowedDualLabels: [...containerLabels].filter(label => fieldLabels.has(label)),
   };
   const checkedPaths = new Map<Page, Set<string>>();
@@ -528,8 +619,22 @@ export async function execute(page: Page, plan: CasePlan, declarations: Record<s
     return [key, value];
   }));
   const annotations = test.info().annotations;
+  const numbers = new Map<string, number>();
   const diagnostic = { type: "arc-plan-step", description: "" };
   annotations.push(diagnostic);
+  const domWarnings = new Set<string>();
+  async function checkDom(actorPage: Page) {
+    const checked = checkedPaths.get(actorPage)!;
+    const path = pagePath(actorPage);
+    if (hygieneIssue || checked.has(path)) return;
+    const { error, warning } = await inspectDomHygiene(actorPage, hygieneLabels);
+    hygieneIssue = error;
+    checked.add(path);
+    if (warning && !domWarnings.has(warning) && domWarnings.size < 4) {
+      domWarnings.add(warning);
+      annotations.push({ type: "arc-dom-warning", description: `${path}: ${warning}` });
+    }
+  }
   let activeActor = plan.steps[0].actor ?? "default";
   const actorPages = new Map([[activeActor, page]]);
   const actorContexts: BrowserContext[] = [];
@@ -581,18 +686,11 @@ export async function execute(page: Page, plan: CasePlan, declarations: Record<s
           actorPages.set(activeActor, actorPage);
           trackRoutes(actorPage);
         }
-        await executeStep(actorPage, step, variables, declarations, applicationURL);
-        if (step.op !== "expect" && step.op !== "hover") {
+        await executeStep(actorPage, step, variables, declarations, numbers, applicationURL);
+        if (!["expect", "hover", "remember_number"].includes(step.op)) {
           checkedPaths.get(actorPage)?.clear();
         }
-        if (step.op === "expect" && !hygieneIssue) {
-          const path = pagePath(actorPage);
-          const checked = checkedPaths.get(actorPage)!;
-          if (!checked.has(path)) {
-            hygieneIssue = await findDomHygieneIssue(actorPage, hygieneLabels);
-            checked.add(path);
-          }
-        }
+        if (step.op === "expect") await checkDom(actorPage);
         recent.set(activeActor, [...completed.slice(-3), location.step]);
         if (step.op === "reload" && location.page_path_before_step !== undefined) {
           reloads.set(activeActor, {
@@ -607,15 +705,7 @@ export async function execute(page: Page, plan: CasePlan, declarations: Record<s
         throw error;
       }
     }
-    for (const actorPage of actorPages.values()) {
-      if (hygieneIssue) break;
-      const path = pagePath(actorPage);
-      const checked = checkedPaths.get(actorPage);
-      if (!checked?.has(path)) {
-        hygieneIssue = await findDomHygieneIssue(actorPage, hygieneLabels);
-        checked?.add(path);
-      }
-    }
+    for (const actorPage of actorPages.values()) await checkDom(actorPage);
     if (hygieneIssue) throw new Error(hygieneIssue);
     annotations.splice(annotations.indexOf(diagnostic), 1);
   } finally {

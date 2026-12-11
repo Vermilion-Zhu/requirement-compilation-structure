@@ -28,10 +28,14 @@ RECOVERY_REQUEST_TIMEOUT = 75
 def partition_contracts(contracts: dict, scenario_limit=12) -> list[dict]:
     """Bound requested output while retaining complete prerequisite and UI context."""
     sources = contracts["scenario_sources"]
+    by_id = {c["id"]: c for c in contracts.get("contracts", []) if isinstance(c, dict) and "id" in c}
     groups, current, count = [], [], 0
     for rid in contracts["implementation_ids"]:
-        weight = sum(owner == rid for owner in sources.values())
-        if current and count+weight > scenario_limit:
+        contract = by_id.get(rid, {})
+        has_scenarios = isinstance(contract.get("scenarios"), list) and len(contract["scenarios"]) > 0
+        raw_weight = sum(owner == rid for owner in sources.values())
+        weight = raw_weight if has_scenarios else max(raw_weight, 2)
+        if current and count + weight > scenario_limit:
             groups.append(current)
             current, count = [], 0
         current.append(rid)

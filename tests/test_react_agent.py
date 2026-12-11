@@ -14,6 +14,7 @@ from uuid import uuid4
 from unittest.mock import Mock, patch
 
 from infrastructure.react_agent.runner import run, request_with_retries, startup_check
+from infrastructure.react_agent.spec_oracle import write_oracle_harness
 from openai import APITimeoutError, BadRequestError
 import httpx
 from infrastructure.react_agent.requirements import compile_requirements
@@ -691,6 +692,7 @@ children:
         self.assertEqual(rejected["target_status"], "PASSED")
         self.assertEqual(rejected["guards"], {impact["selection_tag"]: "FAILED",
                                               first_guard["selection_tag"]: "PASSED"})
+        self.assertEqual(rejected["candidate_feedback"]["case"], impact["title"])
         self.assertNotIn(second_guard["selection_tag"], rejected["guards"])
         self.assertEqual(accepted["outcome"], "accepted")
         self.assertEqual(entry.read_text(encoding="utf-8"), fixed)
@@ -716,6 +718,7 @@ children:
                   "plan_failure": {"source": target["source"], "step": {"number": 2, "op": "expect"},
                                    "page_path_at_error": "/home"},
                   "errors": [{"message": "Target missing"}]}
+        later = {**failed, "plan_failure": {"source": target["source"], "step": {"number": 3}}}
         target_pass, guard_pass = ({**case, "status": "PASSED"} for case in (target, guard))
         unrelated = {"selection_tag": "unrelated", "title": "Other baseline failure", "status": "FAILED",
                      "errors": [{"message": "Full baseline evidence for another case"}]}
@@ -739,7 +742,8 @@ children:
                 self.assertEqual(entry.read_text(), "regressing patch")
                 self.assertFalse(extra.exists())
                 self.assertEqual(artifact.read_text(), "baseline build")
-                cases = [target_pass, {**guard, "status": "FAILED", "errors": [{"message": "Guard failed"}]}]
+                cases = [later, {**guard, "status": "FAILED", "errors": [{"message": "Guard failed"}],
+                                 "plan_failure": {"source": guard["source"], "step": {"number": 2, "op": "expect"}}}]
             elif len(checks) == 4:
                 self.assertEqual(entry.read_text(), "build failure")
                 artifact.write_text("failed build")
@@ -748,7 +752,6 @@ children:
                 self.assertEqual(entry.read_text(), "progress patch")
                 self.assertEqual(artifact.read_text(), "baseline build")
                 artifact.write_text("progress build")
-                later = {**failed, "plan_failure": {"source": target["source"], "step": {"number": 3}}}
                 cases = [later, guard_pass]
             else:
                 self.assertEqual(entry.read_text(), "good patch")
@@ -778,12 +781,17 @@ children:
         self.assertEqual(candidate["case"], "R / Target")
         self.assertEqual(candidate["plan_failure"]["page_path_at_error"], "/editor")
         self.assertEqual(candidate["plan_failure"]["route_changes"][0]["from"], "/home")
-        self.assertEqual(trials[1]["target_status"], "PASSED")
+        self.assertEqual(trials[1]["candidate_feedback"]["case"], guard["title"])
+        self.assertEqual(trials[1]["candidate_feedback"]["plan_failure"]["step"]["number"], 2)
+        self.assertEqual((trials[1]["before_step"], trials[1]["after_step"]), (2, 3))
         self.assertEqual(trials[1]["guards"][guard["selection_tag"]], "FAILED")
         self.assertEqual(trials[2]["result"], "build")
         self.assertEqual(report["case_repairs"][target["selection_tag"]]["repair_rounds"], 5)
-        self.assertEqual(report["case_repairs"][target["selection_tag"]]["failed_checks"], 3)
+        self.assertEqual(report["case_repairs"][target["selection_tag"]]["failed_checks"], 4)
         self.assertEqual(len(model.requests), 6)
+        request = json.loads(model.requests[3][-1]["content"])
+        result = next(obs["result"] for obs in request["observations"] if obs["tool"] == "verify")
+        self.assertEqual(result["repair_trial"]["candidate_feedback"]["case"], guard["title"])
         self.assertIn("Full baseline evidence for another case", model.requests[1][-1]["content"])
         for request in model.requests[2:5]:
             observations = json.loads(request[-1]["content"])["observations"]
@@ -901,7 +909,8 @@ children:
             finally:
                 server.shutdown()
                 thread.join(timeout=5)
-        self.assertEqual(served, [baseline, "<h1>Target</h1>", good, good])
+        self.assertEqual(served, [baseline, "<h1>Target</h1>", good, good, good])
+        self.assertEqual(len(report["shared_state_checks"]), 1)
         self.assertEqual([trial["outcome"] for trial in report["repair_trials"]], ["rolled_back", "accepted"])
         self.assertIn("Shared view", model.requests[2][-1]["content"])
         self.assertTrue(report["behavior_verified"])
@@ -1250,14 +1259,14 @@ description: 'Show "Saved"(role=status) with "Undo"(role=button).'
                          ["ASSERTION_FAILURE", "ACCEPTANCE_PASSED"])
         self.assertTrue(report["behavior_verified"])
 
-        for shared_result, expected_calls in ((failing, 3), ({"passed": False, "stage": "startup"}, 2)):
+        for shared_result, expected_calls, expected_reqs in ((failing, 2, 2), ({"passed": False, "stage": "startup"}, 2, 1)):
             with self.subTest(shared_result=shared_result.get("stage", "unchanged")):
-                self.output = self.root / f"shared-{expected_calls}"
+                self.output = self.root / f"shared-{expected_reqs}"
                 checks = iter((passing, shared_result, passing))
                 with patch("infrastructure.react_agent.runner.startup_check", side_effect=startup) as check:
                     model, report = self.run_agent([{"actions": [verify]}] * 2, acceptance=suite, max_steps=4)
                 self.assertEqual(check.call_count, expected_calls)
-                self.assertEqual(len(model.requests), expected_calls - 1)
+                self.assertEqual(len(model.requests), expected_reqs)
                 self.assertEqual(len(report["shared_state_checks"]), 1)
                 self.assertEqual(report["status"], "ACCEPTANCE_PASSED")
                 self.assertTrue(report["behavior_verified"])
@@ -1349,6 +1358,114 @@ description: 'Show "Saved"(role=status) with "Undo"(role=button).'
             self.assertTrue(report["restored_verified_snapshot"])
             self.assertEqual((self.output / "frontend/src/App.tsx").read_text(encoding="utf-8"),
                              "export const good = 1;")
+
+        stalled_dir = self.root / "stalled_acceptance"
+        stalled_plan = {"cases": [{**plan["cases"][0], "title": title} for title in ("P1", "P2", "D1")]}
+        p1, p2, d1 = compile_plan(self.input, stalled_dir, stalled_plan, require_coverage=False)["cases"]
+        stalled_suite = BrowserSuite(stalled_dir, cli)
+
+        def evidence(p1_status, p2_status, d1_status, *, duration=10000):
+            passed = p1_status == p2_status == d1_status == "PASSED"
+            return {"passed": passed, "build": True, "health": True, "page": True,
+                    "acceptance": {"kind": "ACCEPTANCE_PASSED" if passed else "ASSERTION_FAILURE",
+                                   "stats": {"duration": duration},
+                                   "cases": [{**p1, "status": p1_status}, {**p2, "status": p2_status}, {**d1, "status": d1_status}],
+                                   "requirements": {"R1": {"status": "PASSED" if passed else "FAILED"}}}}
+
+        app_path = "frontend/src/App.tsx"
+        baseline, fixed = "export const fixed = false;", "export const fixed = true;"
+        verify_action = {"tool": "verify"}
+        for regresses in (False, True):
+            with self.subTest(stalled_shared_audit_regresses=regresses):
+                self.output = self.root / f"app_stalled_{regresses}"
+                replies = [
+                    {"actions": [{"tool": "write", "path": app_path, "content": baseline}, verify_action]},
+                    {"actions": [verify_action]},
+                    {"actions": [{"tool": "write", "path": app_path, "content": fixed},
+                                 {"tool": "write", "path": "scripts/oracle_probe.mjs", "content": "// probe"},
+                                 verify_action]},
+                ]
+                baseline_res = evidence("PASSED", "PASSED", "FAILED")
+                shared_bad = {"passed": False, "build": True, "health": True, "page": True,
+                              "acceptance": {"kind": "ASSERTION_FAILURE", "cases": [
+                                  {**p1, "status": "PASSED"},
+                                  {**p2, "status": "FAILED", "plan_failure": {"step": {"number": 2}},
+                                   "errors": [{"message": "Shared identity collision"}]},
+                              ]}}
+                candidate = evidence("PASSED" if not regresses else "FAILED", "PASSED", "PASSED")
+                shared_ok = evidence("PASSED", "PASSED", "PASSED")
+                side_effects = [baseline_res, baseline_res, shared_bad, candidate]
+                if not regresses:
+                    side_effects.append(shared_ok)
+                with (patch("infrastructure.react_agent.runner.AcceptanceSchedule.repair_limit", 1),
+                      patch("infrastructure.react_agent.runner.startup_check", side_effect=side_effects) as check):
+                    model, report = self.run_agent(replies, acceptance=stalled_suite, max_steps=6)
+                self.assertTrue(check.call_args_list[1].kwargs["exhaustive"])
+                self.assertIsNone(check.call_args_list[2].kwargs.get("selection"))
+                self.assertFalse(hasattr(check.call_args_list[2].kwargs["acceptance"], "for_application"))
+                obs = json.loads(model.requests[2][-1]["content"])["observations"][-1]["result"]
+                self.assertEqual(obs["status"], "CONTRACT_AUDIT_REQUIRED")
+                self.assertEqual([item["title"] for item in obs["contract_audit"]["deferred_cases"]], [d1["title"]])
+                self.assertEqual([item["title"] for item in obs["contract_audit"]["shared_state_failures"]], [p2["title"]])
+                outcome = report["contract_audit_outcome"]
+                if regresses:
+                    self.assertEqual(outcome["outcome"], "rolled_back")
+                    self.assertTrue(report["restored_verified_snapshot"])
+                    self.assertEqual(report["status"], "VERIFICATION_STALLED")
+                    self.assertEqual(report["verification_stall"]["deferred_cases"], [d1["selection_tag"]])
+                    self.assertEqual((self.output / app_path).read_text(encoding="utf-8"), baseline)
+                else:
+                    self.assertEqual(outcome["outcome"], "committed")
+                    self.assertEqual(report["status"], "PARTIAL_ACCEPTANCE_PASSED")
+                    self.assertNotIn("verification_stall", report)
+                    self.assertEqual((self.output / app_path).read_text(encoding="utf-8"), fixed)
+                for scratch in ("_arc_oracle_harness.mjs", "oracle_probe.mjs", "oracle-probe-report.json"):
+                    self.assertFalse((self.output / "scripts" / scratch).exists())
+
+    @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
+    def test_oracle_harness_probes_api_and_browser(self):
+        server = self.output / "backend/dist/server.js"
+        server.parent.mkdir(parents=True)
+        server.write_text("""\
+const http = require('node:http');
+const server = http.createServer((req, res) => {
+  if (req.url === '/api/health') {
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({status: 'ok'}));
+  } else if (req.url === '/') {
+    res.setHeader('Content-Type', 'text/html');
+    res.end('<html><body><h1>Oracle Ready</h1></body></html>');
+  } else {
+    res.writeHead(404).end();
+  }
+});
+server.listen(Number(process.env.PORT), '127.0.0.1', () => {
+  console.log(`Application listening at http://127.0.0.1:${server.address().port}`);
+});
+""", encoding="utf-8")
+        cli = Path(os.environ["REACT_PLAYWRIGHT_CLI"]).resolve()
+        write_oracle_harness(self.output, playwright_module=(cli.parents[2] / "playwright/index.mjs").as_uri(),
+                             channel=os.environ.get("REACT_BROWSER_CHANNEL"))
+        (self.output / "scripts/oracle_probe.mjs").write_text("""\
+import { runOracleProbe } from './_arc_oracle_harness.mjs';
+
+await runOracleProbe(async ({ baseURL, api, withBrowser, check }) => {
+  const response = await api('/api/health');
+  check('R', 'health', response.ok && (await response.json()).status === 'ok');
+  await withBrowser(async (page) => {
+    await page.goto(baseURL + '/');
+    check('R', 'heading', await page.getByRole('heading', { name: 'Oracle Ready' }).isVisible());
+  });
+});
+""", encoding="utf-8")
+        result = subprocess.run(["node", "scripts/oracle_probe.mjs"], cwd=self.output,
+                                capture_output=True, text=True, check=True, timeout=90)
+        for relative in (".arc/oracle-probe-report.json", "scripts/oracle-probe-report.json"):
+            path = self.output / relative
+            self.assertTrue(path.is_file(), result.stdout + result.stderr)
+            report = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(report["passed"], 2, report)
+            self.assertEqual(report["failed"], 0, report)
 
 
 if __name__ == "__main__":

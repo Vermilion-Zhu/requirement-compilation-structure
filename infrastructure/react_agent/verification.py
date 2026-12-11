@@ -48,6 +48,11 @@ def summarize(report: dict, returncode: int) -> dict:
                 "errors": [attempt["error"] for attempt in attempts if attempt.get("error")]}
             if location := plan_failure_details(attempts):
                 case["plan_failure"] = location
+            warnings = dict.fromkeys(annotation["description"]
+                                     for attempt in attempts for annotation in attempt.get("annotations", [])
+                                     if annotation.get("type") == "arc-dom-warning" and annotation.get("description"))
+            if warnings:
+                case["dom_warnings"] = list(warnings)
             cases.append(case)
         for child in suite.get("suites", []):
             visit(child)

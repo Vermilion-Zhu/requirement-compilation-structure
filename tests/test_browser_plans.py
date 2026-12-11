@@ -548,9 +548,18 @@ class BrowserPlans(unittest.TestCase):
             "shared": '<span aria-label="Balance">25</span>',
         }
         ready = {"op": "expect", "check": "visible", "target": {"role": "heading", "name": "Summary"}}
-        _, _, plan = self.scoped_plan(source, [ready])
-        cases = [{**plan["cases"][0], "title": name,
+        (self.input / "requirements.yaml").write_text(yaml.safe_dump({
+            "id": "ROOT", "children": [
+                {"id": "R", "description": source},
+                {"id": "OTHER", "description": 'Show "Summary"(role=heading).'},
+            ],
+        }), encoding="utf8")
+        cases = [{"requirement_id": "R", "source": "requirements.yaml#/children/0/description", "title": name,
                   "steps": [{"op": "goto", "url": "/" + name}, ready]} for name in markup]
+        cases.append({
+            "requirement_id": "OTHER", "source": "requirements.yaml#/children/1/description", "title": "unrelated",
+            "steps": [{"op": "goto", "url": "/bare"}, ready],
+        })
         directory = self.root / "suite"
         compile_plan(self.input, directory, {"cases": cases})
         suite = BrowserSuite(directory, Path(os.environ["REACT_PLAYWRIGHT_CLI"]),
@@ -582,6 +591,10 @@ class BrowserPlans(unittest.TestCase):
         self.assertRegex(bare["errors"][0]["message"], r'Subtotal.*<span>.*role="region".*section')
         for name in ("section", "explicit", "shared"):
             self.assertEqual(results["R / " + name]["status"], "PASSED")
+        unrelated = results["OTHER / unrelated"]
+        self.assertEqual(unrelated["status"], "PASSED", unrelated)
+        self.assertEqual(len(unrelated["dom_warnings"]), 1)
+        self.assertIn('Declared region "Subtotal"', unrelated["dom_warnings"][0])
 
     @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
     def test_browser_checks_container_and_field_label_collisions(self):
@@ -2435,6 +2448,218 @@ server.listen(Number(process.env.PORT), "127.0.0.1", () => {
         suite = BrowserSuite(directory, Path(os.environ["REACT_PLAYWRIGHT_CLI"]),
                              channel=os.environ.get("REACT_BROWSER_CHANNEL"))
         result = suite.for_application(application)("http://127.0.0.1:9", self.root / "actor-results", 60)
+        self.assertTrue(result["passed"], result)
+
+
+    def number_delta_plan(self):
+        (self.input / "requirements.yaml").write_text(yaml.safe_dump({
+            "id": "R",
+            "description": 'Show "Total"(role=status) and "Apply adjustment"(role=button).',
+            "scenarios": [{"name": "Apply and revert an adjustment", "steps": [{
+                "Given": "A total determined by existing records.",
+                "When": "Apply the adjustment and then apply it again to revert it.",
+                "Then": "After the first activation the total is baseline+10. The second restores the baseline.",
+            }]}],
+        }), encoding="utf8")
+        raw, contracts = compile_requirements(self.input)
+        total = {"role": "status", "name": "Total"}
+        toggle = {"op": "click", "target": {"role": "button", "name": "Apply adjustment"}}
+        case = {"requirement_id": "R", "title": "Adjustment", "source": "requirements.yaml#/scenarios/0",
+                "steps": [{"op": "goto", "url": "/"},
+                          {"op": "expect", "check": "visible", "target": total},
+                          {"op": "remember_number", "target": total, "key": "starting_total"},
+                          toggle,
+                          {"op": "expect", "check": "number_delta", "target": total, "key": "starting_total", "value": 10},
+                          toggle,
+                          {"op": "expect", "check": "number_delta", "target": total, "key": "starting_total", "value": 0}]}
+        return raw, contracts, {"cases": [case]}
+
+    def test_number_delta_requires_a_prior_observation_and_covers_source_delta(self):
+        raw, contracts, plan = self.number_delta_plan()
+        case = plan["cases"][0]
+        with self.assertRaisesRegex(ValueError, "baseline\\+10"):
+            validate_plan(raw, contracts, {"cases": [{**case, "steps": case["steps"][:2]}]})
+        with self.assertRaisesRegex(ValueError, "prior remember_number"):
+            validate_plan(raw, contracts, {"cases": [{**case, "steps": [*case["steps"][:2], *case["steps"][3:]]}]})
+        with self.assertRaisesRegex(ValueError, "restores the baseline"):
+            validate_plan(raw, contracts, {"cases": [{**case, "steps": case["steps"][:-1]}]})
+        self.assertEqual(validate_plan(raw, contracts, plan)[0]["steps"][-1]["value"], 0)
+
+    def viewport_plan(self):
+        (self.input / "requirements.yaml").write_text(yaml.safe_dump({
+            "id": "R", "description": 'Open "Topic"(role=button) and show "Selected topic"(role=heading).',
+            "scenarios": [{"name": "Open the topic at a narrow viewport", "steps": [{
+                "Given": "The topic index is open.",
+                "When": "Resize the viewport to 390×844 and activate Topic.",
+                "Then": "The selected heading is in the guide panel viewport and receives keyboard focus.",
+            }]}],
+        }), encoding="utf-8")
+        raw, contracts = compile_requirements(self.input)
+        return raw, contracts, {"cases": [{
+            "requirement_id": "R", "title": "Topic", "source": "requirements.yaml#/scenarios/0",
+            "steps": [
+                {"op": "goto", "url": "/"},
+                {"op": "viewport", "width": 390, "height": 844},
+                {"op": "press", "value": "Tab"},
+                {"op": "expect", "check": "focused", "target": {"role": "button", "name": "Topic"}},
+                {"op": "press", "value": "Enter"},
+                {"op": "expect", "check": "in_viewport", "target": {"role": "heading", "name": "Selected topic"}},
+                {"op": "expect", "check": "focused", "target": {"role": "heading", "name": "Selected topic"}},
+            ],
+        }]}
+
+    def test_viewport_case_requires_the_source_size_and_visibility_in_the_viewport(self):
+        raw, contracts, plan = self.viewport_plan()
+        case = plan["cases"][0]
+        visible = {**case["steps"][-2], "check": "visible"}
+        with self.assertRaisesRegex(ValueError, "390×844"):
+            validate_plan(raw, contracts, {"cases": [{**case, "steps": [case["steps"][0], case["steps"][2], visible]}]})
+        with self.assertRaisesRegex(ValueError, "in_viewport"):
+            validate_plan(raw, contracts, {"cases": [{**case, "steps": [*case["steps"][:-2], visible, case["steps"][-1]]}]})
+        with self.assertRaisesRegex(ValueError, "focused"):
+            without_focus = [step for step in case["steps"] if step.get("check") != "focused"]
+            validate_plan(raw, contracts, {"cases": [{**case, "steps": without_focus}]})
+        with self.assertRaisesRegex(ValueError, "390×844"):
+            wrong_size = {**case["steps"][1], "width": 375}
+            validate_plan(raw, contracts, {"cases": [{**case, "steps": [case["steps"][0], wrong_size, *case["steps"][2:]]}]})
+        self.assertEqual(validate_plan(raw, contracts, plan)[0]["steps"][1], case["steps"][1])
+
+    @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
+    def test_browser_number_delta_distinguishes_state_change_and_restoration(self):
+        _, _, plan = self.number_delta_plan()
+        case = plan["cases"][0]
+        cases = [{**case, "title": name, "steps": [{"op": "goto", "url": "/" + name}, *case["steps"][1:]]}
+                 for name in ("correct", "wrong-change", "wrong-restore")]
+        directory = self.root / "number-delta"
+        compile_plan(self.input, directory, {"cases": cases})
+        suite = BrowserSuite(directory, Path(os.environ["REACT_PLAYWRIGHT_CLI"]),
+                             channel=os.environ.get("REACT_BROWSER_CHANNEL"), max_failures=0)
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                increase = 0 if self.path == "/wrong-change" else 10
+                remainder = 3 if self.path == "/wrong-restore" else 0
+                markup = f'''<output id="total" aria-label="Total">1,072</output>
+                  <button id="toggle">Apply adjustment</button><script>
+                  let active = false;
+                  document.querySelector("#toggle").onclick = () => {{
+                    active = !active;
+                    document.querySelector("#total").textContent =
+                      (1072 + (active ? {increase} : {remainder})).toLocaleString("en-US");
+                  }};
+                  </script>'''
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(markup.encode())
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                result = suite(f"http://127.0.0.1:{server.server_port}", self.root / "out-delta", 90)
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+        results = {case["title"]: case for case in result["cases"]}
+        self.assertEqual(results["R / correct"]["status"], "PASSED", result)
+        self.assertEqual(results["R / wrong-change"]["plan_failure"]["step"]["number"], 5)
+        self.assertEqual(results["R / wrong-restore"]["plan_failure"]["step"]["number"], 7)
+
+    @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
+    def test_browser_viewport_assertion_detects_a_visible_but_offscreen_heading(self):
+        _, _, plan = self.viewport_plan()
+        base = plan["cases"][0]
+        cases = [{**base, "title": name, "steps": [{"op": "goto", "url": "/" + name}, *base["steps"][1:]]}
+                 for name in ("scrolls", "does-not-scroll", "does-not-focus")]
+        directory = self.root / "viewport"
+        compile_plan(self.input, directory, {"cases": cases})
+        suite = BrowserSuite(directory, Path(os.environ["REACT_PLAYWRIGHT_CLI"]),
+                             channel=os.environ.get("REACT_BROWSER_CHANNEL"), max_failures=0)
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                scroll = "heading.scrollIntoView();" if self.path != "/does-not-scroll" else ""
+                focus = "heading.focus({preventScroll: true});" if self.path != "/does-not-focus" else ""
+                script = f"""const heading = document.querySelector('h1');
+                    document.querySelector('button').onclick = () => {{ {scroll} {focus} }};"""
+                markup = f"""<style>button {{ display: none; }} h1 {{ margin-top: 1400px; }}
+                  @media (width: 390px) and (height: 844px) {{ button {{ display: block; }} }}</style>
+                  <button>Topic</button><h1 tabindex="-1">Selected topic</h1><script>{script}</script>"""
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(markup.encode())
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                result = suite(f"http://127.0.0.1:{server.server_port}", self.root / "out-viewport", 80)
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+        results = {case["title"]: case for case in result["cases"]}
+        self.assertEqual(results["R / scrolls"]["status"], "PASSED", result)
+        broken = results["R / does-not-scroll"]
+        self.assertEqual(broken["status"], "FAILED")
+        self.assertEqual(broken["plan_failure"]["step"]["check"], "in_viewport")
+        self.assertEqual(results["R / does-not-focus"]["status"], "FAILED")
+        self.assertEqual(results["R / does-not-focus"]["plan_failure"]["step"]["check"], "focused")
+
+    @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
+    def test_browser_combobox_supports_fill_and_select_option_on_native_and_custom_controls(self):
+        (self.input / "requirements.yaml").write_text(
+            'id: R\ndescription: Select "Country"(role=combobox) using native or custom choices.\n', encoding="utf-8")
+        cases = []
+        for title, url, op in (
+            ("native select_option", "/native", "select_option"),
+            ("native fill", "/native", "fill"),
+            ("custom select_option", "/custom", "select_option"),
+            ("custom fill", "/custom", "fill"),
+        ):
+            cases.append({"requirement_id": "R", "title": title, "source": "requirements.yaml#/description",
+                          "steps": [
+                              {"op": "goto", "url": url},
+                              {"op": op, "target": {"role": "combobox", "name": "Country"}, "value": "China"},
+                              {"op": "expect", "check": "text", "target": {"role": "status", "name": "Chosen"}, "value": "China"},
+                          ]})
+        directory = self.root / "combobox-suite"
+        compile_plan(self.input, directory, {"cases": cases})
+        suite = BrowserSuite(directory, Path(os.environ["REACT_PLAYWRIGHT_CLI"]),
+                             channel=os.environ.get("REACT_BROWSER_CHANNEL"), max_failures=0)
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/native":
+                    body = """<label for="c">Country</label><select id="c" onchange="document.getElementById('out').textContent=this.value">
+                      <option value="">Please select</option><option value="China">China</option></select><output id="out" aria-label="Chosen"></output>"""
+                else:
+                    body = """<button role="combobox" aria-label="Country" aria-expanded="false" onclick="document.getElementById('lb').hidden=false">Select</button>
+                      <div id="lb" role="listbox" hidden><div role="option" onclick="document.getElementById('out').textContent='China';document.getElementById('lb').hidden=true">China</div></div>
+                      <output id="out" aria-label="Chosen"></output>"""
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(body.encode())
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                result = suite(f"http://127.0.0.1:{server.server_port}", self.root / "out-combobox", 90)
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
         self.assertTrue(result["passed"], result)
 
 

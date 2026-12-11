@@ -12,9 +12,21 @@ from infrastructure.react_agent.provenance import fingerprint
 from infrastructure.utils.files import save_json, save_text
 
 
-ACTIONS = {"click", "dblclick", "hover", "fill", "press", "select_option", "check", "uncheck", "expect", "goto", "reload"}
+ACTIONS = {"click", "dblclick", "hover", "fill", "press", "select_option", "check", "uncheck", "expect", "goto",
+           "reload", "remember_number", "viewport"}
 ASSERTIONS = {"visible", "hidden", "count", "text", "contains_text", "not_contains_text", "value", "attribute",
-              "accessible_name", "checked", "record_keys", "relative_order", "numeric_order", "url"}
+              "accessible_name", "checked", "record_keys", "relative_order", "numeric_order", "url",
+              "number_delta", "in_viewport", "focused"}
+BASELINE_OFFSET = re.compile(r"\bbaseline\s*([+\-−])\s*([0-9]{1,12})(?![\w%]|[.,][0-9])", re.IGNORECASE)
+BASELINE_RESTORATION = re.compile(r"\brestor(?:e|es)\b[^.;\r\n]{0,140}\bbaseline\b", re.IGNORECASE)
+VIEWPORT_SIZE = re.compile(
+    r"\b(?:resize|set)\s+(?:the\s+)?(?:browser\s+)?viewport\s+to\s+(\d{2,4})\s*[x×]\s*(\d{2,4})\b",
+    re.IGNORECASE,
+)
+VIEWPORT_OUTCOME = re.compile(
+    r"\b(?:is|appears)\s+(?:in|within)\s+(?:[a-z'’-]+\s+){0,5}viewport\b", re.IGNORECASE,
+)
+KEYBOARD_FOCUS_OUTCOME = re.compile(r"\b(?:receives|has|retains)\s+keyboard\s+focus\b", re.IGNORECASE)
 # getByRole's public role union in the pinned Playwright 1.55.0 driver.
 PLAYWRIGHT_ROLES = frozenset("""
     alert alertdialog application article banner blockquote button caption cell checkbox code columnheader
@@ -45,6 +57,12 @@ Return {"cases":[{"requirement_id":"...","source":"requirements.yaml#/...",
 Cover every key of scenario_sources with real assertions. Cite the assigned scenario pointer
 or a clause beneath it in each case's source. A requirement without explicit scenarios uses
 its requirement pointer or a clause beneath it. Use distinct case titles within a requirement.
+When a scenario_sources pointer targets a requirement without an explicit scenarios list
+(or a single scenario whose requirement description states additional validation rejections,
+permission denials, derived/formula recalculations, sorting/filtering modes, or aggregation
+workflows not covered by sibling scenarios), emit 2 to 3 focused cases citing that pointer
+with distinct titles so positive persistence, state/calculation updates, and
+rejection/permission rules are independently tested using declared controls.
 If given missing_scenarios for correction, return cases only for those pointers.
 Each case must independently prepare
 its own records through the UI. Use variables for isolated identities and reference them
@@ -55,6 +73,16 @@ text, while ordinary unique titles receive a bracketed suffix. Preserve field fo
 length limits and negative test data. Fixed seed credentials must remain literal.
 Keep actions grounded in original Given/When/Then outcomes. Cover identity, rejection
 and reload when required. Keep reload and actions that open a form in the source order.
+When an outcome compares a displayed integer with its prior value, use
+{"op":"remember_number","target":{...},"key":"before"} before the change, then
+{"op":"expect","check":"number_delta","target":{...},"key":"before","value":10}
+to check an increase of 10. Use 0 to confirm a required restoration after the UI settles.
+For explicit baseline+N or baseline-N outcomes, include the signed comparison.
+When the scenario resizes the viewport, use {"op":"viewport","width":390,"height":844}
+with the stated dimensions before testing the responsive behavior. Use check "in_viewport"
+for a target the user must see within the current viewport after the stated action.
+Use check "focused" for the named recipient of keyboard focus. Drive existing focus
+with targetless press actions when verifying a Tab traversal.
 For source-defined filter modes with distinguishable data, verify their different returned records.
 When the source opens a record, reloads, then opens its editor, verify the editor fields
 after that sequence.
@@ -668,6 +696,8 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
         used = set()
         unique_names = {name for name, item in variables.items() if item.get("unique")}
         supplied_variables = set()
+        number_baselines = set()
+        observed_deltas = []
         assertions = 0
         targeted_labels = [label for step in steps if (label := exclusion_label(step)) is not None]
         exclusions = source_exclusions(scenario_id, targeted_labels)
@@ -689,6 +719,8 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
             fields = {"op", "target", "url", "value", "key", "check"}
             if operation == "goto":
                 fields.add("actor")
+            if operation == "viewport":
+                fields = {"op", "width", "height"}
             order_check = step["op"] == "expect" and step.get("check") in ("relative_order", "numeric_order")
             if record_check or (order_check and step["check"] == "numeric_order"):
                 fields.add("comparison")
@@ -706,6 +738,9 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                 if "actor" in step and (not isinstance(actor, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", actor)):
                     raise ValueError(f"{scenario_id}, step {index}: actor must be a static session name")
                 supplied_variables.update(VARIABLE.findall(url))
+            elif operation == "viewport":
+                if any(type(step.get(side)) is not int or not 1 <= step[side] <= 4096 for side in ("width", "height")):
+                    raise ValueError(f"{scenario_id}, step {index}: viewport needs integer width and height from 1 to 4096")
             elif step["op"] != "reload":
                 selector = step.get("target")
                 rid = case["requirement_id"]
@@ -769,6 +804,12 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                 if not isinstance(step.get("value"), str) or (step["op"] == "press" and not step["value"].strip()):
                     raise ValueError("This action needs a string value")
                 supplied_variables.update(VARIABLE.findall(step["value"]))
+            if operation == "remember_number":
+                key = step.get("key")
+                if (set(step) != {"op", "target", "key"} or not isinstance(key, str)
+                        or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) or key in number_baselines):
+                    raise ValueError(f"{scenario_id}, step {index}: remember_number needs a new identifier key and a target")
+                number_baselines.add(key)
             if step["op"] == "expect":
                 assertions += 1
                 check = step.get("check")
@@ -785,11 +826,20 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                     step["value"] = step["value"] == "true"
                     del step["key"]
                 value = step.get("value")
+                if check == "number_delta":
+                    key = step.get("key")
+                    if not isinstance(key, str) or key not in number_baselines:
+                        raise ValueError(f"{scenario_id}, step {index}: number_delta needs a prior remember_number key")
+                    if type(value) is not int or not -(2**53 - 1) <= value <= 2**53 - 1:
+                        raise ValueError(f"{scenario_id}, step {index}: number_delta needs a safe integer offset")
+                    observed_deltas.append((key, value))
                 if check == "url":
                     if not isinstance(value, str) or not value.startswith("/") or value.startswith("//") or "\\" in value:
                         raise ValueError("URL assertions need a same-origin path value")
                     if "key" in step or "comparison" in step or "items" in step:
                         raise ValueError("URL assertions only accept check and value")
+                elif check in {"in_viewport", "focused"} and set(step) != {"op", "target", "check"}:
+                    raise ValueError(f"{scenario_id}, step {index}: {check} only needs a target")
                 elif check == "count" and (type(value) is not int or value < 0):
                     raise ValueError("Count assertions need nonnegative integers")
                 if record_check:
@@ -831,7 +881,7 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                 elif check == "checked":
                     if role not in CHECKABLE_ROLES or type(value) is not bool or "key" in step:
                         raise ValueError("Checked assertions need a checkable role and a boolean value")
-                elif check not in {"visible", "hidden", "count"} and not isinstance(value, str):
+                elif check not in {"visible", "hidden", "count", "number_delta", "in_viewport", "focused"} and not isinstance(value, str):
                     raise ValueError("This assertion needs a string value")
                 if check == "contains_text" and (exact := selector.get("text")):
                     if not VARIABLE.search(exact) and not VARIABLE.search(value):
@@ -851,6 +901,41 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
         if navigation_clicks:
             raise ValueError(f"{scenario_id}: the test must click the navigation control named in the When clause: "
                              + ", ".join(sorted(navigation_clicks)) + ". Opening its URL is insufficient.")
+        scenario = resolve_source(raw, scenario_id)
+        original_steps = scenario.get("steps") if isinstance(scenario, dict) else None
+        if isinstance(original_steps, list):
+            sizes = {(step["width"], step["height"]) for step in steps if step["op"] == "viewport"}
+            for clause in original_steps:
+                if not isinstance(clause, dict):
+                    continue
+                when = clause.get("When")
+                if isinstance(when, str):
+                    for width, height in VIEWPORT_SIZE.findall(when):
+                        if (int(width), int(height)) not in sizes:
+                            raise ValueError(f"{scenario_id}: original action requires a viewport of {width}×{height}")
+                then = clause.get("Then")
+                if isinstance(then, str):
+                    offsets = [int(magnitude) * (1 if sign == "+" else -1)
+                               for sign, magnitude in BASELINE_OFFSET.findall(then)]
+                    for offset in offsets:
+                        if not any(delta == offset for _, delta in observed_deltas):
+                            raise ValueError(f"{scenario_id}: original outcome baseline{offset:+d} requires "
+                                             "remember_number before the action and number_delta afterward.")
+                    if len(offsets) == 1 and offsets[0] != 0 and BASELINE_RESTORATION.search(then):
+                        changed_keys = set()
+                        restored = False
+                        for key, delta in observed_deltas:
+                            if delta == offsets[0]:
+                                changed_keys.add(key)
+                            elif delta == 0 and key in changed_keys:
+                                restored = True
+                                break
+                        if not restored:
+                            raise ValueError(f"{scenario_id}: the outcome restores the baseline; check a zero offset "
+                                             "against the same key after checking the change.")
+                    for pattern, check in ((VIEWPORT_OUTCOME, "in_viewport"), (KEYBOARD_FOCUS_OUTCOME, "focused")):
+                        if pattern.search(then) and not any(step.get("check") == check for step in steps):
+                            raise ValueError(f"{scenario_id}: use {check} for the corresponding original outcome")
         case["ui_checks"] = sorted(used)
     if require_coverage:
         missing_requirements = known - {case["requirement_id"] for case in cases}
