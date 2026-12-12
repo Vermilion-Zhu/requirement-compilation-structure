@@ -251,6 +251,69 @@ def expand_entry_steps(steps: list, entries, raw: dict) -> list:
     return expanded
 
 
+def bind_seeded_profile(steps, scenario, declarations, descriptions):
+    """A login example's profile caption belongs to its account, not every session."""
+    accounts = {}
+    for part in scenario.get("steps") or []:
+        if not isinstance(part, dict) or not isinstance(part.get("Given"), str):
+            continue
+        for line in part["Given"].splitlines():
+            if not line.lstrip().startswith("- ") or "display_name" not in line:
+                continue
+            try:
+                data = json.loads(line.partition(":")[2])
+            except ValueError:
+                continue
+            if not isinstance(data, dict):
+                continue
+            for row in data.values():
+                if isinstance(row, dict) and all(isinstance(row.get(k), str) and row[k]
+                                                for k in ("email", "password", "display_name")):
+                    accounts.setdefault(row["email"], set()).add((row["password"], row["display_name"]))
+    if not accounts:
+        return
+
+    def identity(step):
+        target = step.get("target") or {}
+        if not isinstance(target, dict):
+            return None, None
+        decl = declarations.get(str(target.get("declaration")), {})
+        return decl.get("role", target.get("role")), decl.get("label", target.get("name"))
+
+    profiles = {}
+    names = {name for rows in accounts.values() for _, name in rows}
+    for decl in declarations.values():
+        if decl["role"] not in {"button", "link"} or decl.get("template") or decl["label"] not in names:
+            continue
+        text = descriptions.get(decl.get("requirement_id"), "")
+        match = re.search(re.escape('"' + decl["label"] + '"')
+                          + r'[^.;\n]{0,45}?\b(?:(header|banner) )?profile action\b', text, re.I)
+        if match:
+            key = (decl["role"], decl["label"])
+            profiles[key] = bool(match[1]) or profiles.get(key, False)
+    for email, password, submit, check in zip(steps, steps[1:], steps[2:], steps[3:]):
+        group = (email, password, submit, check)
+        if [s.get("op") if isinstance(s, dict) else None for s in group] != ["fill", "fill", "click", "expect"]:
+            continue
+        if any("actor" in s for s in group[1:]) or check.get("check") != "visible":
+            continue
+        if [str(identity(s)[1]).casefold() for s in group[:2]] != ["email", "password"]:
+            continue
+        if str(identity(submit)[1]).casefold() not in {"log in", "login", "sign in"}:
+            continue
+        role, name = identity(check)
+        if not isinstance(name, str) or not isinstance(role, str) or (role, name) not in profiles:
+            continue
+        rows = accounts.get(str(email.get("value")), set())
+        if len(rows) != 1 or set(check["target"]) not in ({"declaration"}, {"role", "name"}):
+            continue
+        expected_password, display = next(iter(rows))
+        if password.get("value") == expected_password and display != name and not VARIABLE.search(display):
+            check["target"] = {"role": role, "name": display}
+            if profiles[(role, name)]:
+                check["target"]["within"] = {"role": "banner"}
+
+
 def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=True, _annotate_scope=False) -> list[dict]:
     if not isinstance(plan, dict):
         raise ValueError("A browser-test plan must be an object")
@@ -259,6 +322,7 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
         raise ValueError("A test plan needs cases")
     known = set(contracts["implementation_ids"])
     owners = {item["id"]: item["source"] for item in contracts["contracts"]}
+    descriptions = {item["id"]: str(item.get("description", "")) for item in contracts["contracts"]}
     scenario_sources = contracts["scenario_sources"]
     declarations = resolve_names(raw, contracts, plan.get("name_resolutions", {}))
     def declared_name(declaration):
@@ -693,6 +757,7 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
         if not isinstance(steps[0], dict) or steps[0].get("op") != "goto":
             raise ValueError("Each fresh browser case must start with navigation")
         case["steps"] = steps = expand_entry_steps(steps, plan.get("entries"), raw)
+        bind_seeded_profile(steps, resolve_source(raw, scenario_id), declarations, descriptions)
         used = set()
         unique_names = {name for name, item in variables.items() if item.get("unique")}
         supplied_variables = set()
@@ -1019,14 +1084,17 @@ def guard_view_transitions(case: dict, declarations: dict) -> None:
 
 
 def reconcile_undeclared_action_roles(cases: list[dict], declarations: dict) -> None:
-    """Unify button/link roles when separate cases guess different roles for an undeclared action."""
+    """Compare action references within one scope, giving explicit roles priority."""
     explicit_single_roles = set()
+    local_roles = set()
     for item in declarations.values():
         if item["role"] in {"link", "button"} and not item.get("template"):
             allowed = {item["role"], *item.get("role_alternatives", [])}
             if not ({"link", "button"} <= allowed):
                 label = item.get("resolved_accessible_name", item.get("default_accessible_name", item["label"]))
                 explicit_single_roles.add(label)
+                if item.get("requirement_id"):
+                    local_roles.add((item["requirement_id"], label, item["role"]))
 
     def scope_key(within):
         if not isinstance(within, dict):
@@ -1041,8 +1109,11 @@ def reconcile_undeclared_action_roles(cases: list[dict], declarations: dict) -> 
             return (within["role"], within["name"], parent_key)
         return json.dumps(within, sort_keys=True)
 
-    roles_by_key = {}
-    candidates = []
+    actions = {}
+    def register(scope, name, role, target, *, declared=False, order=None):
+        if scope is None or not name or VARIABLE.search(name):
+            return
+        actions.setdefault((scope, name), []).append((role, target, declared, order))
     for case in cases:
         # Unscoped actions need a common entry route and preceding interaction path.
         path = []
@@ -1056,27 +1127,51 @@ def reconcile_undeclared_action_roles(cases: list[dict], declarations: dict) -> 
                         and target.get("name") and not VARIABLE.search(target["name"])):
                     target = {**target, "role": "action"}
                 path.append((step["op"], step.get("actor"), json.dumps(target, sort_keys=True)))
+            if step.get("check") == "relative_order":
+                for item in step["items"]:
+                    if set(item) == {"role", "name"} and item["role"] in {"link", "button"}:
+                        fixed = (case.get("requirement_id"), item["name"], item["role"]) in local_roles
+                        register(scope_key(step["target"]), item["name"], item["role"], item,
+                                 declared=fixed, order=step["items"])
             if not (step["op"] == "click" or (step["op"] == "expect" and step.get("check") == "visible")):
                 continue
             if step.get("unique_destination") or step.get("navigation_role") in {"button", "link"}:
                 continue
             selector = step.get("target") or {}
             role, name = selector.get("role"), selector.get("name")
-            if ("declaration" in selector or role not in {"link", "button"} or not isinstance(name, str)
-                    or not name or VARIABLE.search(name) or name in explicit_single_roles):
-                continue
             scope = scope_key(selector.get("within"))
+            decl = declarations.get(selector.get("declaration"))
+            if (decl and not decl.get("template") and not decl.get("role_alternatives")
+                    and decl["role"] in {"link", "button"} and set(selector) == {"declaration", "within"}):
+                label = decl.get("resolved_accessible_name", decl.get("default_accessible_name", decl["label"]))
+                register(scope, label, decl["role"], step, declared=True)
+            if ("declaration" in selector or role not in {"link", "button"} or not isinstance(name, str)
+                    or set(selector) - {"role", "name", "within"}):
+                continue
             if (scope is None and step["op"] == "click" and len(previous) > 1
                     and previous[0][0] == "goto" and previous[-1][0] == "click"
                     and set(selector) == {"role", "name"}):
                 scope = ("path", previous)
-            key = (scope, name)
-            roles_by_key.setdefault(key, set()).add(role)
-            candidates.append((key, step))
+            register(scope, name, role, step, declared=(case.get("requirement_id"), name, role) in local_roles)
 
-    for key, step in candidates:
-        if key[0] is not None and {"link", "button"} <= roles_by_key[key]:
-            step["navigation_role"] = "either"
+    for (_, name), refs in actions.items():
+        if len({role for role, *_ in refs}) < 2:
+            continue
+        declared = {role for role, _, fixed, _ in refs if fixed}
+        if len(declared) > 1 or (not declared and name in explicit_single_roles):
+            continue
+        chosen = next(iter(declared), "either")
+        for _, target, _, order in refs:
+            if order is not None:
+                if chosen != "either":
+                    target["role"] = chosen
+                # Don't force a component to render a second control to pass a sort check.
+                for item in order:
+                    if (set(item) == {"role", "name"} and item["role"] in {"link", "button"}
+                            and item["name"] not in explicit_single_roles and not VARIABLE.search(item["name"])):
+                        item["either_action"] = True
+            else:
+                target["navigation_role"] = chosen
 
 
 def compile_plan(requirements: Path, output: Path, plan: dict, *, require_coverage=True) -> dict:

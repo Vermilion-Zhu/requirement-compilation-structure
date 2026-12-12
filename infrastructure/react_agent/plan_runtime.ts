@@ -1,7 +1,7 @@
 import { expect, test, type BrowserContext, type Frame, type Locator, type Page } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 
-type Target = { role?: string; name?: string; text?: string; declaration?: string; within?: Target;
+type Target = { role?: string; name?: string; text?: string; declaration?: string; within?: Target; either_action?: boolean;
   bindings?: Record<string, string>; record?: true | { column: string; value: string } | { text: string } };
 type Step = { op: string; target?: Target; value?: string | number | string[]; key?: string; url?: string; actor?: string;
   check?: string; items?: Target | Target[]; width?: number; height?: number;
@@ -562,7 +562,8 @@ async function executeStep(page: Page, step: Step, variables: Record<string, str
         case "relative_order":
         case "numeric_order": {
           await expect(locator).toHaveCount(1);
-          const itemLocator = async (item: Target) => (await locate(locator, item, variables, declarations, target))
+          const itemLocator = async (item: Target) => (await locate(locator, item, variables, declarations, target,
+            true, item.either_action ? navigationRoles : undefined))
             .filter({ visible: true });
           if (step.check === "relative_order") await checkRelativeOrder(await Promise.all((step.items as Target[]).map(itemLocator)));
           else await checkNumericOrder(await itemLocator(step.items as Target), step.comparison === "nondecreasing");

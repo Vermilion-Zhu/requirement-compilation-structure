@@ -231,6 +231,71 @@ class BrowserPlans(unittest.TestCase):
             with self.subTest(bad_step=bad_step), self.assertRaises(ValueError):
                 validate_plan(raw, contracts, candidate)
 
+    def test_seeded_login_uses_current_actor_only_for_profile_action(self):
+        from infrastructure.react_agent.test_plan import bind_seeded_profile
+        accounts = {"a": {"email": "a@test.org", "password": "pw", "display_name": "Avery"},
+                    "b": {"email": "b@test.org", "password": "pw", "display_name": "Bea"}}
+        given = {"steps": [{"Given": "Seed prerequisites:\n- users: " + json.dumps(accounts)}]}
+        steps = [{"op": "fill", "value": "b@test.org", "target": {"role": "textbox", "name": "Email"}},
+                 {"op": "fill", "value": "pw", "target": {"role": "textbox", "name": "Password"}},
+                 {"op": "click", "target": {"role": "button", "name": "Log in"}},
+                 {"op": "expect", "check": "visible", "target": {"declaration": "D"}}]
+        decl = {"D": {"label": "Avery", "role": "button", "requirement_id": "auth"}}
+        contracts = {"auth": 'After login "Avery"(role=button) is the profile action.'}
+        for change in ({"actor": "another"}, {"check": "hidden"}, {"target": {"role": "button", "name": "Delete"}}):
+            sample = deepcopy(steps)
+            sample[-1].update(change)
+            original = deepcopy(sample)
+            bind_seeded_profile(sample, given, decl, contracts)
+            self.assertEqual(sample, original)
+        for change in ({"value": "wrong"}, {"value": "b@test.org"}):
+            sample = deepcopy(steps)
+            sample[1].update(change)
+            bind_seeded_profile(sample, given, decl, contracts)
+            self.assertEqual(sample[-1], steps[-1])
+        scoped = deepcopy(steps)
+        bind_seeded_profile(scoped, given, decl, {"auth": '"Avery"(role=button) header profile action'})
+        self.assertEqual(scoped[-1]["target"]["within"], {"role": "banner"})
+        composite = deepcopy(steps)
+        composite[-1]["target"] = {"role": "button", "name": "Bea b@test.org"}
+        bind_seeded_profile(composite, given, decl, {"auth": '"Bea b@test.org" is the profile action.'})
+        self.assertEqual(composite[-1]["target"]["name"], "Bea b@test.org")
+        bind_seeded_profile(steps, given, decl, contracts)
+        self.assertEqual(steps[-1]["target"], {"role": "button", "name": "Bea"})
+
+    def test_role_guess_yields_to_single_declared_action_in_same_named_scope(self):
+        declarations = {"submit": {"role": "button", "label": "Continue"},
+                        "dialog": {"role": "dialog", "label": "Registration"}}
+        action = {"op": "click", "target": {"declaration": "submit", "within": {"declaration": "dialog"}}}
+        guess = {"op": "expect", "check": "visible", "target": {"role": "link", "name": "Continue",
+                 "within": {"role": "dialog", "name": "Registration"}}}
+        other = deepcopy(guess)
+        other["target"]["within"]["name"] = "Review"
+        reconcile_undeclared_action_roles([{"steps": [action]}, {"steps": [guess, other]}], declarations)
+        self.assertEqual(guess.get("navigation_role"), "button")
+        self.assertEqual(action.get("navigation_role"), "button")
+        self.assertNotIn("navigation_role", other)
+
+    def test_relative_order_and_click_share_the_same_named_action(self):
+        scope = {"role": "region", "name": "Library"}
+        order = {"op": "expect", "check": "relative_order", "target": scope,
+                 "items": [{"role": "link", "name": "Alpha"}, {"role": "link", "name": "Beta"}]}
+        click = {"op": "click", "target": {"role": "button", "name": "Alpha", "within": scope}}
+        reconcile_undeclared_action_roles([{"steps": [order]}, {"steps": [click]}], {})
+        self.assertEqual(click.get("navigation_role"), "either")
+        self.assertTrue(order["items"][0]["either_action"])
+        self.assertTrue(order["items"][1]["either_action"])
+
+        explicit = {"role": "button", "label": "Alpha", "requirement_id": "B"}
+        click.pop("navigation_role")
+        for item in order["items"]:
+            item.pop("either_action")
+        reconcile_undeclared_action_roles([{"requirement_id": "A", "steps": [order]},
+                                           {"requirement_id": "B", "steps": [click]}], {"d": explicit})
+        self.assertEqual(click["navigation_role"], "button")
+        self.assertEqual(order["items"][0], {"role": "button", "name": "Alpha"})
+        self.assertTrue(order["items"][1]["either_action"])
+
     def test_unscoped_conflict_needs_the_same_route_and_click_path(self):
         def path(role, url="/", origin="Library"):
             return {"steps": [{"op": "goto", "url": url},
