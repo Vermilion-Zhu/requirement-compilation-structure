@@ -1044,7 +1044,18 @@ def reconcile_undeclared_action_roles(cases: list[dict], declarations: dict) -> 
     roles_by_key = {}
     candidates = []
     for case in cases:
+        # Unscoped actions need a common entry route and preceding interaction path.
+        path = []
         for step in case["steps"]:
+            previous = tuple(path)
+            if step["op"] == "goto":
+                path = [("goto", step.get("url"), step.get("actor"))]
+            elif step["op"] != "expect":
+                target = step.get("target") or {}
+                if (step["op"] == "click" and target.get("role") in {"button", "link"}
+                        and target.get("name") and not VARIABLE.search(target["name"])):
+                    target = {**target, "role": "action"}
+                path.append((step["op"], step.get("actor"), json.dumps(target, sort_keys=True)))
             if not (step["op"] == "click" or (step["op"] == "expect" and step.get("check") == "visible")):
                 continue
             if step.get("unique_destination") or step.get("navigation_role") in {"button", "link"}:
@@ -1054,7 +1065,12 @@ def reconcile_undeclared_action_roles(cases: list[dict], declarations: dict) -> 
             if ("declaration" in selector or role not in {"link", "button"} or not isinstance(name, str)
                     or not name or VARIABLE.search(name) or name in explicit_single_roles):
                 continue
-            key = (scope_key(selector.get("within")), name)
+            scope = scope_key(selector.get("within"))
+            if (scope is None and step["op"] == "click" and len(previous) > 1
+                    and previous[0][0] == "goto" and previous[-1][0] == "click"
+                    and set(selector) == {"role", "name"}):
+                scope = ("path", previous)
+            key = (scope, name)
             roles_by_key.setdefault(key, set()).add(role)
             candidates.append((key, step))
 

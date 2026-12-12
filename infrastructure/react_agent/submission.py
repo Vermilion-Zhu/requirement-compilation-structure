@@ -120,13 +120,20 @@ def compile_application(requirements: Path, output: Path, *, playwright_cli: Pat
         plan = {"cases": [], "name_resolutions": {}}
         covered = set()
 
-        def request_cases(index, batch, initial, missing, errors, attempt, remaining, *, recovery=False):
+        sibling_queue = []
+        pending = []
+
+        def request_cases(index, batch, initial, missing, errors, attempt, remaining, *, recovery=False, siblings=()):
             messages = [initial]
             if errors is not None:
                 instruction = ("Compile only these remaining scenarios from their source. Rebuild the invalid "
                                "steps with supported operations and scoped targets. Keep each original outcome."
                                if recovery else
                                "Return cases only for missing_scenarios. Earlier valid cases have been retained.")
+                if siblings:
+                    instruction = ("Correct only the rejected cases listed here, preserving each title, requirement_id "
+                                   "and source. Other cases from these sources are already accepted. "
+                                   + json.dumps(siblings, ensure_ascii=False))
                 messages.append({"role": "user", "content": json.dumps({
                     "missing_scenarios": list(missing), "validation_error": errors, "instruction": instruction,
                 }, ensure_ascii=False)})
@@ -148,7 +155,35 @@ def compile_application(requirements: Path, output: Path, *, playwright_cli: Pat
                 record["usage"] = usage
                 prefix = "" if len(batches) == 1 else f"batch-{index}-"
                 save_json(evidence / f"test-proposal-{prefix}{attempt}.json", proposal)
+                if siblings and isinstance(proposal, dict) and isinstance(proposal.get("cases"), list):
+                    proposal = {**proposal, "cases": [
+                        case for case in proposal["cases"] if isinstance(case, dict)
+                        and any(all(case.get(k) == v for k, v in item.items()) for item in siblings)]}
                 errors = accept_cases(raw, {**batch, "scenario_sources": missing}, proposal, plan)
+                if errors and not recovery and isinstance(proposal, dict) and isinstance(proposal.get("cases"), list):
+                    # A valid sibling already covers the prose pointer, so ordinary missing-source retries skip it.
+                    prose = {c["id"]: c["source"] for c in batch["contracts"] if not c.get("scenarios")}
+                    accepted = {(c["requirement_id"], c["title"]) for c in plan["cases"]}
+                    retained = {c["scenario_id"] for c in plan["cases"]}
+                    rejected = []
+                    for case in proposal["cases"]:
+                        if not isinstance(case, dict):
+                            continue
+                        item = {k: case.get(k) for k in ("requirement_id", "title", "source")}
+                        if not all(isinstance(v, str) and v for v in item.values()):
+                            continue
+                        rid = item["requirement_id"]
+                        pointer = prose.get(rid)
+                        if (pointer in missing and pointer in retained and (rid, item["title"]) not in accepted
+                                and (item["source"] == pointer or item["source"].startswith(pointer + "/"))
+                                and item not in rejected):
+                            rejected.append(item)
+                    if rejected:
+                        pending.extend(rejected)
+                        for start in range(0, len(rejected), RECOVERY_CHUNK_SIZE):
+                            group = rejected[start:start + RECOVERY_CHUNK_SIZE]
+                            subset = {prose[item["requirement_id"]]: item["requirement_id"] for item in group}
+                            sibling_queue.append((index, batch, initial, subset, errors, group))
             covered.update(case["scenario_id"] for case in plan["cases"])
             missing = {source: rid for source, rid in missing.items() if source not in covered}
             if errors:
@@ -175,19 +210,24 @@ def compile_application(requirements: Path, output: Path, *, playwright_cli: Pat
             missing_items = list(missing.items())
             for offset in range(0, len(missing_items), RECOVERY_CHUNK_SIZE):
                 chunk = dict(missing_items[offset:offset + RECOVERY_CHUNK_SIZE])
-                recovery_queue.append((index, batch, initial, chunk, errors, 3 + offset // RECOVERY_CHUNK_SIZE))
+                recovery_queue.append((index, batch, initial, chunk, errors, 3 + offset // RECOVERY_CHUNK_SIZE, ()))
 
+        for index, batch, initial, subset, errors, group in sibling_queue:
+            recovery_queue.append((index, batch, initial, subset, errors, 3 + len(recovery_queue), group))
         if recovery_queue and "stop_reason" not in generation:
             # Give each ordinary batch a chance before spending the optional recovery budget.
             collection_reserve = min(30, time_budget / 10) if time_budget is not None else 0
             recovery_deadline = min(test_deadline - collection_reserve, monotonic() + RECOVERY_TIME_LIMIT)
-            for calls, (index, batch, initial, missing, errors, attempt) in enumerate(recovery_queue):
+            for calls, (index, batch, initial, missing, errors, attempt, siblings) in enumerate(recovery_queue):
                 remaining = recovery_deadline - monotonic()
                 if calls >= RECOVERY_CALL_LIMIT or remaining <= 0:
                     generation["recovery_stop_reason"] = "CALL_LIMIT" if calls >= RECOVERY_CALL_LIMIT else "TIME_LIMIT"
                     break
                 request_cases(index, batch, initial, missing, errors, attempt,
-                              min(remaining, RECOVERY_REQUEST_TIMEOUT), recovery=True)
+                              min(remaining, RECOVERY_REQUEST_TIMEOUT), recovery=True, siblings=siblings)
+        if pending:
+            generation["unrecovered_siblings"] = [
+                item for item in pending if not any(all(c[k] == v for k, v in item.items()) for c in plan["cases"])]
         generation["elapsed_seconds"] = monotonic() - before
         report["uncovered_scenarios"] = sorted(contracts["scenario_sources"].keys() - covered)
         report["uncovered_requirements"] = sorted({

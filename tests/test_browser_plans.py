@@ -231,6 +231,23 @@ class BrowserPlans(unittest.TestCase):
             with self.subTest(bad_step=bad_step), self.assertRaises(ValueError):
                 validate_plan(raw, contracts, candidate)
 
+    def test_unscoped_conflict_needs_the_same_route_and_click_path(self):
+        def path(role, url="/", origin="Library"):
+            return {"steps": [{"op": "goto", "url": url},
+                              {"op": "click", "target": {"role": "button", "name": origin}},
+                              {"op": "click", "target": {"role": role, "name": "Catalog"}},
+                              {"op": "click", "target": {"role": role, "name": "Details"}}]}
+
+        cases = [path("link"), path("button"), path("link", url="/other"), path("button", origin="Admin")]
+        reconcile_undeclared_action_roles(cases, {})
+        for case in cases[:2]:
+            self.assertEqual([s.get("navigation_role") for s in case["steps"]], [None, None, "either", "either"])
+        for case in cases[2:]:
+            self.assertFalse(any("navigation_role" in s for s in case["steps"]))
+        fixed = [path("link"), path("button")]
+        reconcile_undeclared_action_roles(fixed, {"id": {"role": "link", "label": "Details"}})
+        self.assertNotIn("navigation_role", fixed[0]["steps"][-1])
+
     def test_reconcile_action_roles_uses_all_scope_ancestors(self):
         def action(role, ancestor):
             return {"op": "click", "target": {

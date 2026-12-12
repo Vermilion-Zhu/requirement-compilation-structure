@@ -21,7 +21,8 @@ Expose form validation rejections with explicit role="alert" (or the declared fe
 Render clickable tags and chips as <button> or <a> elements, declared dropdowns and comboboxes as native <select> unless a custom ARIA combobox is required, and declared radios and checkboxes as native <input type="radio"> or <input type="checkbox">. When clicking a textbox opens a picker dialog, attach the open handler on the input as well as any companion picker button.
 When multiple records or workflow steps exist, scope queries and mutations cleanly to the owning user, workspace, or active record, and keep section/article aria-labels unique or unambiguous under shared sequential state.
 Keep modals and dialogs within the viewport using max-height: 90vh and overflow-y: auto or a scrollable body so Done, Save and Close remain clickable.
-Render post-submit status feedback outside dialogs that close on submission, keep numeric metric regions purely numeric without appending label words, and render activity entries as combined text without standalone actor-name spans that repeat the header identity.
+Render post-submit status feedback outside dialogs that close on submission. Preserve visible captions in the source wording beside numeric-only outputs. Put each independently displayed field value in its own element, separate from captions and icons. Keep a single activity sentence together when required.
+When a workflow opens a named page, use its stated name as the visible page heading unless the source specifies another title. Do not turn every named region into a heading.
 Honor ui_declarations.container ownership. An action declared inside feedback belongs
 inside that feedback element, whose explicit label keeps its accessible name separate.
 Use ui_declarations.destination_role when first implementing a collection and reuse
