@@ -122,6 +122,8 @@ def compile_application(requirements: Path, output: Path, *, playwright_cli: Pat
 
         sibling_queue = []
         pending = []
+        rejected_groups = {}
+        prose = {c["id"]: c["source"] for c in contracts["contracts"] if not c.get("scenarios")}
 
         def request_cases(index, batch, initial, missing, errors, attempt, remaining, *, recovery=False, siblings=()):
             messages = [initial]
@@ -160,12 +162,9 @@ def compile_application(requirements: Path, output: Path, *, playwright_cli: Pat
                         case for case in proposal["cases"] if isinstance(case, dict)
                         and any(all(case.get(k) == v for k, v in item.items()) for item in siblings)]}
                 errors = accept_cases(raw, {**batch, "scenario_sources": missing}, proposal, plan)
-                if errors and not recovery and isinstance(proposal, dict) and isinstance(proposal.get("cases"), list):
-                    # A valid sibling already covers the prose pointer, so ordinary missing-source retries skip it.
-                    prose = {c["id"]: c["source"] for c in batch["contracts"] if not c.get("scenarios")}
-                    accepted = {(c["requirement_id"], c["title"]) for c in plan["cases"]}
-                    retained = {c["scenario_id"] for c in plan["cases"]}
-                    rejected = []
+                if errors and not siblings and isinstance(proposal, dict) and isinstance(proposal.get("cases"), list):
+                    # A later retry can accept just one of several outcomes at the same source.
+                    proposed = {}
                     for case in proposal["cases"]:
                         if not isinstance(case, dict):
                             continue
@@ -174,17 +173,24 @@ def compile_application(requirements: Path, output: Path, *, playwright_cli: Pat
                             continue
                         rid = item["requirement_id"]
                         pointer = prose.get(rid)
-                        if (pointer in missing and pointer in retained and (rid, item["title"]) not in accepted
-                                and (item["source"] == pointer or item["source"].startswith(pointer + "/"))
-                                and item not in rejected):
-                            rejected.append(item)
-                    if rejected:
-                        pending.extend(rejected)
-                        for start in range(0, len(rejected), RECOVERY_CHUNK_SIZE):
-                            group = rejected[start:start + RECOVERY_CHUNK_SIZE]
-                            subset = {prose[item["requirement_id"]]: item["requirement_id"] for item in group}
-                            sibling_queue.append((index, batch, initial, subset, errors, group))
+                        if pointer in missing and (item["source"] == pointer or item["source"].startswith(pointer + "/")):
+                            proposed.setdefault(rid, {})[item["title"]] = item
+                    if any(len(items) > 1 for items in proposed.values()):
+                        rejected_groups.setdefault(index, []).append((proposed, errors))
             covered.update(case["scenario_id"] for case in plan["cases"])
+            if not siblings and index in rejected_groups:
+                accepted = {(c["requirement_id"], c["title"]) for c in plan["cases"]}
+                for proposed, reasons in rejected_groups[index]:
+                    # A wholly renamed retry gives no evidence of which outcome is missing.
+                    rejected = [item for rid, items in proposed.items()
+                                if any((rid, title) in accepted for title in items)
+                                for title, item in items.items()
+                                if (rid, title) not in accepted and item not in pending]
+                    pending.extend(rejected)
+                    for start in range(0, len(rejected), RECOVERY_CHUNK_SIZE):
+                        group = rejected[start:start + RECOVERY_CHUNK_SIZE]
+                        subset = {prose[item["requirement_id"]]: item["requirement_id"] for item in group}
+                        sibling_queue.append((index, batch, initial, subset, reasons, group))
             missing = {source: rid for source, rid in missing.items() if source not in covered}
             if errors:
                 record["validation_error"] = "\n".join(errors)
@@ -212,19 +218,24 @@ def compile_application(requirements: Path, output: Path, *, playwright_cli: Pat
                 chunk = dict(missing_items[offset:offset + RECOVERY_CHUNK_SIZE])
                 recovery_queue.append((index, batch, initial, chunk, errors, 3 + offset // RECOVERY_CHUNK_SIZE, ()))
 
-        for index, batch, initial, subset, errors, group in sibling_queue:
-            recovery_queue.append((index, batch, initial, subset, errors, 3 + len(recovery_queue), group))
-        if recovery_queue and "stop_reason" not in generation:
+        if (recovery_queue or sibling_queue) and "stop_reason" not in generation:
             # Give each ordinary batch a chance before spending the optional recovery budget.
             collection_reserve = min(30, time_budget / 10) if time_budget is not None else 0
             recovery_deadline = min(test_deadline - collection_reserve, monotonic() + RECOVERY_TIME_LIMIT)
-            for calls, (index, batch, initial, missing, errors, attempt, siblings) in enumerate(recovery_queue):
+            calls = 0
+            while recovery_queue or sibling_queue:
+                if recovery_queue:
+                    index, batch, initial, missing, errors, attempt, siblings = recovery_queue.pop(0)
+                else:
+                    index, batch, initial, missing, errors, siblings = sibling_queue.pop(0)
+                    attempt = 3 + calls
                 remaining = recovery_deadline - monotonic()
                 if calls >= RECOVERY_CALL_LIMIT or remaining <= 0:
                     generation["recovery_stop_reason"] = "CALL_LIMIT" if calls >= RECOVERY_CALL_LIMIT else "TIME_LIMIT"
                     break
                 request_cases(index, batch, initial, missing, errors, attempt,
                               min(remaining, RECOVERY_REQUEST_TIMEOUT), recovery=True, siblings=siblings)
+                calls += 1
         if pending:
             generation["unrecovered_siblings"] = [
                 item for item in pending if not any(all(c[k] == v for k, v in item.items()) for c in plan["cases"])]

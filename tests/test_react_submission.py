@@ -160,6 +160,25 @@ class ReactSubmissionTests(unittest.TestCase):
         self.assertEqual(report["test_generation"]["unrecovered_siblings"], [])
         self.assertLessEqual(self.tests.generate.call_args.args[1], 75)
 
+    def test_partial_retry_keeps_other_prose_outcome_from_rejected_batch(self):
+        (self.input / "requirements.yaml").write_text(
+            "id: R\ndescription: Show Hello. On dismissal show Goodbye.\n", encoding="utf-8")
+        first = self.plan["cases"][0]
+        second = {**first, "title": "Dismiss", "steps": [first["steps"][0],
+                  {"op": "click", "target": {"role": "button", "name": "Dismiss"}},
+                  {"op": "expect", "target": {"text": "Goodbye"}, "check": "visible"}]}
+        bad = [{**case, "steps": [first["steps"][0], {"op": "unsupported"}]} for case in (first, second)]
+        self.tests.generate.side_effect = [({"cases": bad}, {}), ({"cases": [first]}, {}),
+                                           ({"cases": [second]}, {})]
+        with patch("infrastructure.react_agent.submission.BrowserSuite.collect", return_value={"passed": True}):
+            report = self.compile(checker=lambda *_: {"passed": True})
+        manifest = json.loads((Path(report["evidence"]) / "tests/acceptance-manifest.json").read_text())
+        self.assertEqual([case["title"] for case in manifest["cases"]], ["R / Greeting", "R / Dismiss"])
+        self.assertEqual(self.tests.generate.call_count, 3)
+        request = json.loads(self.tests.generate.call_args.args[0][-1]["content"])
+        self.assertIn("Dismiss", request["instruction"])
+        self.assertNotIn("Greeting", request["instruction"])
+
     def test_final_recovery_is_scoped_to_a_small_uncovered_remainder(self):
         first, second = self.write_two_scenarios()
         malformed = {**second, "steps": [second["steps"][0], {"op": "expect", "check": "visible"}]}
