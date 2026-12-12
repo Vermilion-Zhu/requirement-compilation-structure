@@ -16,7 +16,7 @@ ACTIONS = {"click", "dblclick", "hover", "fill", "press", "select_option", "chec
            "reload", "remember_number", "viewport"}
 ASSERTIONS = {"visible", "hidden", "count", "text", "contains_text", "not_contains_text", "value", "attribute",
               "accessible_name", "checked", "record_keys", "relative_order", "numeric_order", "url",
-              "number_delta", "in_viewport", "focused"}
+              "number_delta", "integer_at_least", "integer_at_most", "in_viewport", "focused"}
 BASELINE_OFFSET = re.compile(r"\bbaseline\s*([+\-−])\s*([0-9]{1,12})(?![\w%]|[.,][0-9])", re.IGNORECASE)
 BASELINE_RESTORATION = re.compile(r"\brestor(?:e|es)\b[^.;\r\n]{0,140}\bbaseline\b", re.IGNORECASE)
 VIEWPORT_SIZE = re.compile(
@@ -148,7 +148,7 @@ A click or dblclick uses its target only. Put its actual label in target, never 
 press may omit target to send a key (such as Enter, Escape, Tab, or Delete) to the currently focused element; fill on a gridcell edits the cell directly or through its active editor.
 For a record from the given initial state, use its fixed name. A unique name must
 refer to a record already created earlier in that case.
-Assertions use op=expect, check=visible|hidden|count|text|contains_text|not_contains_text|value|attribute|accessible_name|checked|record_keys|url.
+Assertions use op=expect, check=__ASSERTIONS__.
 A url assertion omits target and sets value to the expected same-origin path (for example "/repos/demo").
 For a table whose original source specifies independently readable record identities
 and the expected complete result set, use record_keys. Select the table itself
@@ -158,8 +158,8 @@ and put identity strings in value. Use comparison="members" for an unordered set
 and "ordered" for an explicit sort. Check the order after each sort action.
 Example: {"op":"expect","check":"record_keys","target":{"role":"table"},
 "key":"Reference","comparison":"ordered","value":["Order A","Order B"]}.
-Text/value/name assertions use value. Use text for rendered status outputs and value
-for form fields and grid cells. Count uses a nonnegative integer value.
+Use text for exact rendered status outputs and value for form fields and grid cells.
+Use count for the number of matching elements, not the number displayed inside one.
 For authored multiline content, keep the full value with line breaks in one text or contains_text check.
 Attribute assertions additionally use key, such as aria-pressed, with a string value.
 Use checked with a boolean value for checkbox and radio selection.
@@ -177,14 +177,17 @@ An exact text target's own text cannot contain an unrelated identity. Check the 
 and the independent identity separately or check the original containing region.
 For relative order of named items, use check="relative_order", target set to their
 containing region, list, or navigation, and items set to the distinct semantic targets in expected
-order. Do not concatenate record texts. For numeric sorting use check="numeric_order"
-with the result scope as target, the individual amount selector as items, and
-comparison="nondecreasing" or "nonincreasing". Equal values may appear in either order.
+order. For numeric sorting use check="numeric_order" with the collection as target,
+one selector matching all displayed amounts or counts as items, and comparison="nondecreasing"
+or "nonincreasing". Check live order before leaving the collection. Ties can appear in either order.
+For explicit inclusive integer bounds on a displayed value, use check="integer_at_least"
+or "integer_at_most" with an integer value and a stable target scoped to that record.
+Check bounds and sorting separately. Never infer fixed values or a fixed order from mutable seeds.
 
 Produce structured plans only. JavaScript, mock state and implementation-specific routes
 are outside this test language. Use semantic UI actions and original evidence. Named
 landmarks use accessible names; their names alone do not require separate visible text.
-"""
+""".replace("__ASSERTIONS__", "|".join(sorted(ASSERTIONS)))
 
 
 def playwright_role(role: str) -> str:
@@ -959,6 +962,10 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                         target(item, variables, used, case["requirement_id"], location=f"step {index}: item {position}")
                     if len({json.dumps(item, sort_keys=True) for item in items}) != len(items):
                         raise ValueError("Relative order needs distinct record targets")
+                elif check in {"integer_at_least", "integer_at_most"}:
+                    if type(value) is not int or abs(value) >= 2**53 or "key" in step or "text" in selector:
+                        raise ValueError(f"{scenario_id}, step {index}: {check} needs a safe integer value "
+                                         "and a stable role or declaration target, without key")
                 elif check == "checked":
                     if role not in CHECKABLE_ROLES or type(value) is not bool or "key" in step:
                         raise ValueError("Checked assertions need a checkable role and a boolean value")

@@ -209,11 +209,16 @@ async function checkNumericOrder(items: Locator, ascending: boolean): Promise<vo
       const match = value.trim().match(amount);
       return match ? Number(match[1].replaceAll(",", "").replace("−", "-")) : NaN;
     });
-    const ordered = numbers.every((value, index) => Number.isFinite(value) &&
-      (index === 0 || (ascending ? numbers[index - 1] <= value : numbers[index - 1] >= value)));
-    return { enoughAmounts: numbers.length >= 2, ordered, amounts: text };
+    if (numbers.length < 2) return `Only ${numbers.length} visible values`;
+    for (let i = 0; i < numbers.length; i++) {
+      if (!Number.isFinite(numbers[i])) return `Item ${i + 1} is not a readable number`;
+      if (i && (ascending ? numbers[i - 1] > numbers[i] : numbers[i - 1] < numbers[i])) {
+        return `Items ${i} and ${i + 1}: ${numbers[i - 1]} then ${numbers[i]} violate ${ascending ? "ascending" : "descending"} order`;
+      }
+    }
+    return true;
   }, { message: "Expected visible, individually readable amounts in numeric order" })
-    .toMatchObject({ enoughAmounts: true, ordered: true });
+    .toBe(true);
 }
 
 async function visibleInteger(target: Locator): Promise<number | null> {
@@ -493,6 +498,15 @@ async function executeStep(page: Page, step: Step, variables: Record<string, str
         await expect(locator).toHaveAccessibleName(declaredName(expectedName, variables, target.bindings));
       }
       switch (step.check) {
+        case "integer_at_least":
+        case "integer_at_most": {
+          const observed = expect.poll(() => visibleInteger(locator), {
+            message: `Expected one visible integer: ${step.check} ${value}`,
+          });
+          if (step.check === "integer_at_least") await observed.toBeGreaterThanOrEqual(value as number);
+          else await observed.toBeLessThanOrEqual(value as number);
+          break;
+        }
         case "number_delta": {
           const baseline = numbers.get(step.key!);
           if (baseline === undefined) throw new Error(`Missing numeric baseline "${step.key}"`);

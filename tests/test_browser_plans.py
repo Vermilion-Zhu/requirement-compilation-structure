@@ -1761,12 +1761,20 @@ document.querySelector('#history').onclick = () => setTimeout(() => {{
         anchor = '<a href="/shelf">Example</a>'
         button = "<button>Example</button>"
         price = '<section aria-label="Current price">{}</section>'
+        minimum = {"op": "expect", "check": "integer_at_least", "value": 1000,
+                   "target": {"role": "region", "name": "Current price"}}
+        maximum = {**minimum, "check": "integer_at_most"}
         status = '<div role="status" aria-label="Saved"><button>Undo</button>{}</div>'
         samples = {
             "/ordered": (first + second + "<span hidden>Short answer</span>", order, True),
             "/reversed": (second + first, order, False),
             "/ties": ("".join(price.format(value) for value in ("USD 2.00", "$2.00", "$10.00")), amounts, True),
             "/strings": ("".join(price.format(value) for value in ("10.00", "2.00")), amounts, False),
+            "/larger": (price.format("1,050"), minimum, True),
+            "/below": (price.format("999"), minimum, False),
+            "/equal": (price.format("1000"), maximum, True),
+            "/above": (price.format("1001"), maximum, False),
+            "/missing": ("", maximum, False),
             "/link": (anchor, link, True),
             "/button": (button, link, True),
             "/both": (anchor + button, link, False),
@@ -1798,13 +1806,15 @@ document.querySelector('#history').onclick = () => setTimeout(() => {{
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                result = suite(f"http://127.0.0.1:{server.server_port}", self.root / "scope-and-order-results", 120)
+                result = suite(f"http://127.0.0.1:{server.server_port}", self.root / "scope-and-order-results", 300)
             finally:
                 server.shutdown()
                 thread.join(timeout=5)
         self.assertIn("cases", result, result)
         self.assertEqual({case["title"]: case["passed"] for case in result["cases"]},
                          {f"R / {route}": passed for route, (_, _, passed) in samples.items()}, result)
+        wrong = next(case for case in result["cases"] if case["title"] == "R / /strings")
+        self.assertIn("10 then 2 violate ascending order", wrong["errors"][0]["message"])
 
     def test_click_cannot_look_up_a_random_name_before_supplying_it_to_the_page(self):
         plan = self.template_plan("{shelf name}", {"shelf": {"value": "Shelf", "unique": True}},
@@ -1951,6 +1961,19 @@ document.querySelector('#history').onclick = () => setTimeout(() => {{
             'source': 'requirements.yaml#/description', 'variables': variables or {},
             'steps': [{'op': 'goto', 'url': '/'},
                       {'op': 'expect', 'target': {'declaration': 'UI-1', **target_options}, 'check': 'visible'}]}]}
+
+    def test_integer_bounds_need_a_numeric_limit_and_independent_locator(self):
+        for check in ("integer_at_least", "integer_at_most"):
+            plan = self.template_plan("Inspect")
+            step = plan["cases"][0]["steps"][1]
+            step.update(check=check, target={"role": "status", "name": "Total"}, value=0)
+            validate_plan(self.raw, self.contracts, plan)
+            for invalid in ({"value": True}, {"value": 1.2}, {"value": "9"}, {"value": 2**53},
+                            {"key": "random"}, {"target": {"text": "9"}}):
+                bad = deepcopy(plan)
+                bad["cases"][0]["steps"][1].update(invalid)
+                with self.assertRaises(ValueError):
+                    validate_plan(self.raw, self.contracts, bad)
 
     def test_all_unbound_declaration_slots_are_rejected(self):
         for slot in ('item', 'item.name', 'item_name', 'item name', 'containing shelf name',
