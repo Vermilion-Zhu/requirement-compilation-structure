@@ -86,6 +86,7 @@ def ui_declarations(contracts: list[dict]) -> list[dict]:
     declarations = []
     identities = {}
     edges = {}
+    defaults = {}
     unnamed_navigation = {}
     view_edges = {}
     table_columns = {}
@@ -193,6 +194,17 @@ def ui_declarations(contracts: list[dict]) -> list[dict]:
                             edges.setdefault(declaration["id"], {})[parent["id"]] = {
                                 "container_evidence": text[previous_match.start():match.end()],
                                 "container_source": pointer}
+                        elif (parent["role"] in CONTAINER_ROLES and not parent["template"]
+                              and role in NAVIGATION_ACTIONS and (
+                                  re.fullmatch(r"\s+(?:contains|offers)\s+", connector, re.I)
+                                  or (re.fullmatch(r",\s*(?:(?:click|select|press)(?:ing)?\s+)?", connector, re.I)
+                                      and re.search(r"(?:^|[.!?\n])\s*(?:in|within|inside)\s+"
+                                                    r"(?:[\w -]{1,60}['’]s?\s+)?$",
+                                                    text[:previous_match.start()], re.I)))):
+                            # A named area may contain many independently scoped rows.
+                            group = None
+                            defaults.setdefault(declaration["id"], {})[parent["id"]] = {
+                                "source": pointer, "evidence": text[previous_match.start():match.end()]}
                         elif group and group[2] in (None, role) and re.fullmatch(r"(?:\s*,\s*(?:and\s+)?|\s+and\s+)",
                                                                           connector, re.I):
                             anchor, group_parent, _ = group
@@ -262,6 +274,9 @@ def ui_declarations(contracts: list[dict]) -> list[dict]:
                 {"container": option, **evidence} for option, evidence in edges[child].items() if option != child]
         elif child not in edges and child in unnamed_navigation:
             declaration.update(unnamed_navigation[child])
+        elif child not in edges and len(defaults.get(child, {})) == 1:
+            owner, evidence = next(iter(defaults[child].items()))
+            declaration["default_container"] = {"declaration": owner, **evidence}
     return declarations
 
 

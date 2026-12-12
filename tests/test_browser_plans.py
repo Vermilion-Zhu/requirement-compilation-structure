@@ -19,6 +19,37 @@ from infrastructure.react_agent.verification import BrowserSuite, verification_f
 
 
 class BrowserPlans(unittest.TestCase):
+    def test_named_container_owns_action_but_not_the_result_of_opening_it(self):
+        for sentence in (
+            'In "Orders"(role=region), "Review"(role=button)',
+            'In Settings\' "Orders"(role=region), clicking "Review"(role=button)',
+            'Inside "Orders"(role=region), select "Review"(role=button)',
+            '"Orders"(role=region) contains "Review"(role=button)',
+            '"Orders"(role=region) offers "Review"(role=button)',
+        ):
+            with self.subTest(sentence=sentence):
+                raw, contracts, plan = self.scoped_plan(
+                    sentence + ' opens "Details"(role=dialog).', [
+                        {"op": "click", "target": {"role": "button", "name": "Review"}},
+                        {"op": "expect", "check": "visible", "target": {"role": "dialog", "name": "Details"}}])
+                owner, action, result = contracts["ui_declarations"]
+                self.assertEqual(action["default_container"]["declaration"], owner["id"])
+                self.assertNotIn("default_container", result)
+                [case] = validate_plan(raw, contracts, plan, _annotate_scope=True)
+                self.assertEqual(case["steps"][1]["target"]["within"], {"declaration": owner["id"]})
+                self.assertEqual(case["steps"][1]["scope_source"], "requirements.yaml#/description")
+                row = {"role": "row", "name": "Order 42"}
+                plan["cases"][0]["steps"][1]["target"]["within"] = row
+                [case] = validate_plan(raw, contracts, plan)
+                self.assertEqual(case["steps"][1]["target"]["within"], row)
+
+    def test_no_owner_inferred_across_sentences_or_after_leaving_container(self):
+        for connector in ('. Outside it, ', ', leave it before clicking ', ' does not contain '):
+            _, contracts, _ = self.scoped_plan(
+                'In "Orders"(role=region)' + connector + '"Review"(role=button).', [])
+            self.assertNotIn("container", contracts["ui_declarations"][1])
+            self.assertNotIn("default_container", contracts["ui_declarations"][1])
+
     def test_explicit_unnamed_navigation_owns_its_action(self):
         link = {"role": "link", "name": "Open account"}
         raw, contracts, plan = self.scoped_plan(

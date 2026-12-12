@@ -843,6 +843,15 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                         if owner_source and operation == "click":
                             navigation_clicks.discard(action_name(step))
                     references = target(selector, variables, used, rid, location=f"step {index}: target")
+                    if checks_entry and "within" not in selector and not selector.get("record"):
+                        local = referenced_declaration(selector)
+                        if not local:
+                            matches = literals.get((rid, selector.get("role"), selector.get("name")), [])
+                            local = matches[0] if len(matches) == 1 else None
+                        if local and local["requirement_id"] == rid and (hint := local.get("default_container")):
+                            selector["within"] = {"declaration": hint["declaration"]}
+                            used.add(hint["declaration"])
+                            scope_source = hint["source"]
                     if checks_entry:
                         role = scoped_navigation(selector, rid, f"{scenario_id}, step {index}")
                         if role and _annotate_scope:
