@@ -280,6 +280,44 @@ def ui_declarations(contracts: list[dict]) -> list[dict]:
     return declarations
 
 
+def repair_context(raw, case, failure, declarations):
+    """Keep the generated selector separate from the cited scenario's actual outcome."""
+    source = case.get("scenario_id")
+    try:
+        scenario = resolve_source(raw, source)
+    except ValueError:
+        return {}
+    if not isinstance(scenario, dict):
+        return {}
+    result = {"source": source}
+    if failure.get("source") != case.get("source"):
+        failure = {}
+    step = failure.get("step") or {}
+    if step:
+        result["generated_step"] = {k: step[k] for k in ("number", "op", "check") if k in step}
+    target = step.get("target") or {}
+    declaration = declarations.get(target.get("declaration"), {})
+    if declaration:
+        result["selector_owner"] = declaration["requirement_id"]
+    steps = scenario.get("steps")
+    if not isinstance(steps, list) or not steps:
+        description = scenario.get("description", scenario)
+        text = description.get("text") if isinstance(description, dict) else description
+        if isinstance(text, str):
+            label = declaration.get("label") or target.get("name") or target.get("text")
+            start = max(0, text.find(label) - 200) if isinstance(label, str) and label else 0
+            result["description_excerpt"] = text[start:start + 700]
+        return result
+    # Browser step numbers and source step numbers have different meanings.
+    clauses = [{k: part[k] for k in ("When", "Then") if isinstance(part.get(k), str)}
+               for part in steps if isinstance(part, dict)]
+    if clauses and all(clauses) and sum(len(v) for clause in clauses for v in clause.values()) <= 1200:
+        result["original"] = clauses
+    if step.get("number") in case.get("source_bound_checks", ()):
+        result["identity_from_source"] = True
+    return result
+
+
 def compile_requirements(directory: Path) -> tuple[dict, dict]:
     """Preserve original clauses and metadata while indexing their requirement owners."""
     original = (directory / "requirements.yaml").read_text(encoding="utf-8-sig")

@@ -271,7 +271,7 @@ def bind_seeded_profile(steps, scenario, declarations, descriptions):
                                                 for k in ("email", "password", "display_name")):
                     accounts.setdefault(row["email"], set()).add((row["password"], row["display_name"]))
     if not accounts:
-        return
+        return []
 
     def identity(step):
         target = step.get("target") or {}
@@ -291,6 +291,7 @@ def bind_seeded_profile(steps, scenario, declarations, descriptions):
         if match:
             key = (decl["role"], decl["label"])
             profiles[key] = bool(match[1]) or profiles.get(key, False)
+    bound = []
     for email, password, submit, check in zip(steps, steps[1:], steps[2:], steps[3:]):
         group = (email, password, submit, check)
         if [s.get("op") if isinstance(s, dict) else None for s in group] != ["fill", "fill", "click", "expect"]:
@@ -308,10 +309,13 @@ def bind_seeded_profile(steps, scenario, declarations, descriptions):
         if len(rows) != 1 or set(check["target"]) not in ({"declaration"}, {"role", "name"}):
             continue
         expected_password, display = next(iter(rows))
-        if password.get("value") == expected_password and display != name and not VARIABLE.search(display):
-            check["target"] = {"role": role, "name": display}
-            if profiles[(role, name)]:
-                check["target"]["within"] = {"role": "banner"}
+        if password.get("value") == expected_password and not VARIABLE.search(display):
+            bound.append(check)
+            if display != name:
+                check["target"] = {"role": role, "name": display}
+                if profiles[(role, name)]:
+                    check["target"]["within"] = {"role": "banner"}
+    return bound
 
 
 def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=True, _annotate_scope=False) -> list[dict]:
@@ -757,7 +761,7 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
         if not isinstance(steps[0], dict) or steps[0].get("op") != "goto":
             raise ValueError("Each fresh browser case must start with navigation")
         case["steps"] = steps = expand_entry_steps(steps, plan.get("entries"), raw)
-        bind_seeded_profile(steps, resolve_source(raw, scenario_id), declarations, descriptions)
+        bound = bind_seeded_profile(steps, resolve_source(raw, scenario_id), declarations, descriptions)
         used = set()
         unique_names = {name for name, item in variables.items() if item.get("unique")}
         supplied_variables = set()
@@ -970,6 +974,9 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                 raise ValueError("Undefined case variables: " + ", ".join(sorted(missing)))
             if _annotate_scope and scope_source:
                 step["scope_source"] = scope_source
+        if _annotate_scope:
+            for check in bound:
+                check["_source_bound"] = True
         if not assertions:
             raise ValueError("Each case needs an executable assertion")
         if navigation_clicks:
@@ -1191,11 +1198,16 @@ def compile_plan(requirements: Path, output: Path, plan: dict, *, require_covera
         raise ValueError("A compiled test suite needs at least one valid case")
     declarations = resolve_names(raw, contracts, plan.get("name_resolutions", {}))
     reconcile_undeclared_action_roles(cases, declarations)
+    source_bound = {}
     for case in cases:
         case["steps"] = preserve_multiline_content(case["steps"])
         guard_view_transitions(case, declarations)
+        # Number the checks after all step insertions. Only positions go into the manifest.
+        bound = [i for i, step in enumerate(case["steps"], 1) if step.pop("_source_bound", False)]
         identity = json.dumps([case["scenario_id"], case["title"]], ensure_ascii=False)
         case["selection_tag"] = "@arc-" + sha256(identity.encode("utf-8")).hexdigest()
+        if bound:
+            source_bound[case["selection_tag"]] = bound
     scenario_sources = contracts["scenario_sources"]
     missing = sorted(scenario_sources.keys() - {case["scenario_id"] for case in cases})
     output = output.resolve()
@@ -1222,6 +1234,7 @@ def compile_plan(requirements: Path, output: Path, plan: dict, *, require_covera
               "cases": [{"requirement_id": case["requirement_id"], "source": case["source"], "scenario_id": case["scenario_id"],
                          "file": "acceptance.spec.ts", "title": case["requirement_id"] + " / " + case["title"],
                          "selection_tag": case["selection_tag"],
+                         **({"source_bound_checks": source_bound[case["selection_tag"]]} if case["selection_tag"] in source_bound else {}),
                          "ui_checks": case["ui_checks"], "step_count": len(case["steps"])} for case in cases],
               "resolved_accessible_names": {uid: item["resolved_accessible_name"] for uid, item in declarations.items()
                                             if "resolved_accessible_name" in item},

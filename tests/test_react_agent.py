@@ -39,6 +39,40 @@ class ScriptedModel:
 
 
 class ReactAgentTests(unittest.TestCase):
+    def test_repair_context_separates_source_from_generated_expectations(self):
+        from infrastructure.react_agent.requirements import repair_context
+        source = "requirements.yaml#/scenarios/0"
+        case = {"scenario_id": source, "source": source, "requirement_id": "R", "source_bound_checks": [9]}
+        raw = {"scenarios": [{"steps": [{"Given": 'Signed in.\n- users: {"reader":{"name":"Rae","password":"secret"}}',
+                                        "When": "Open the file", "Then": "Edits stay disabled"}]}]}
+        failure = {"source": source, "actor": "reader", "step": {"number": 9, "op": "expect",
+                   "target": {"declaration": "UI-1"}, "check": "visible"}}
+        declarations = {"UI-1": {"requirement_id": "Login", "evidence": "Example account"}}
+        evidence = repair_context(raw, case, failure, declarations)
+        self.assertEqual(evidence["source"], source)
+        self.assertEqual(evidence["original"][0]["Then"], "Edits stay disabled")
+        self.assertTrue(evidence["identity_from_source"])
+        self.assertEqual(evidence["generated_step"]["number"], 9)
+        self.assertEqual(evidence["selector_owner"], "Login")
+        self.assertNotIn("secret", str(evidence))
+        self.assertNotIn("identity_from_source", repair_context(raw, case, {**failure, "step": {"number": 8}}, declarations))
+        self.assertNotIn("generated_step", repair_context(raw, case, {**failure, "source": "wrong"}, declarations))
+        raw["scenarios"][0]["steps"].append({"When": "Reload", "Then": "Access is unchanged"})
+        self.assertEqual(repair_context(raw, case, failure, declarations)["original"][1]["When"], "Reload")
+        raw["scenarios"][0]["steps"][1]["Then"] = "x" * 1300
+        self.assertNotIn("original", repair_context(raw, case, failure, declarations))
+
+    def test_repair_context_handles_prose_and_ambiguous_data(self):
+        from infrastructure.react_agent.requirements import repair_context
+        source = "requirements.yaml#"
+        case = {"source": source, "scenario_id": source, "requirement_id": "R"}
+        raw = {"description": {"text": "Open a shared file.\nChanging a cell recalculates the sum."}}
+        failure = {"source": source, "actor": "a", "step": {"number": 4, "target": {"name": "sum"}}}
+        self.assertIn("recalculates", str(repair_context(raw, case, failure, {})))
+        raw = {"steps": [{"Given": '- users: {"a":{"name":"First"}}\n- users: {"a":{"name":"Second"}}'}]}
+        self.assertNotIn("identity_from_source", repair_context(raw, case, failure, {}))
+        self.assertEqual(repair_context({}, {**case, "scenario_id": "invalid"}, {}, {}), {})
+
     def test_transient_timeout_retries_the_same_request(self):
         error = APITimeoutError(request=httpx.Request("POST", "https://example.com"))
         error.__cause__ = httpx.ReadTimeout("transport timed out")
@@ -683,8 +717,13 @@ children:
                    {"actions": [replace("<p>Overview</p>", "<h1>Editor</h1>")]},
                    {"actions": [replace(baseline, fixed)]}]
         with patch("infrastructure.react_agent.runner.startup_check", side_effect=check):
-            _, report = self.run_agent(replies, acceptance=suite, max_steps=8)
+            model, report = self.run_agent(replies, acceptance=suite, max_steps=8)
 
+        for request in model.requests[1:3]:
+            focus = json.loads(request[-1]["content"])["repair_focus"]
+            self.assertEqual(focus["description_excerpt"], "Open the editor and show its tools.")
+            self.assertEqual(focus["generated_step"]["number"], 2)
+            self.assertFalse(any("description_excerpt" in msg["content"] for msg in request[:-1]))
         selected = [case["selection_tag"] for case in (target, impact, first_guard)]
         self.assertEqual(checks, [None, selected, selected, None])
         rejected, accepted = report["repair_trials"]

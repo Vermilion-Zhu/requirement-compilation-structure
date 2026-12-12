@@ -20,7 +20,7 @@ from hashlib import sha256
 from infrastructure.react_agent.acceptance_schedule import AcceptanceSchedule, UI_LABEL_FIELDS
 from infrastructure.react_agent.prompt import INSTRUCTIONS
 from infrastructure.react_agent.provenance import fingerprint as framework_fingerprint
-from infrastructure.react_agent.requirements import compile_requirements
+from infrastructure.react_agent.requirements import compile_requirements, repair_context
 from infrastructure.react_agent.spec_oracle import ORACLE_HARNESS, ORACLE_SCRATCH_FILES, write_oracle_harness
 from infrastructure.react_agent.tools import Workspace
 from infrastructure.react_agent.verification import BrowserSuite, compact_failed_case, verification_failure_key, verification_feedback
@@ -303,6 +303,7 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
     ]
     known_labels = {label for item in impact_declarations if not item.get("template")
                     for field in UI_LABEL_FIELDS if (label := item.get(field))}
+    declaration_index = {item["id"]: item for item in impact_declarations}
     session_path = output / ".arc/react-session.json"
     session = None
     if resume:
@@ -772,11 +773,21 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
             preflight = resume and step == 1
             repair = (schedule.begin_repair()
                       if schedule is not None and not preflight and not contract_audit_active else None)
+            request_messages = messages
             if repair:
                 record({"step": step, "repair_attempt": repair})
                 payload = json.loads(messages[-1]["content"])
                 payload["repair_focus"] = repair
                 messages[-1] = {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}
+                tag = repair["selection_tag"]
+                verified = verified_cases.get(tag)
+                if verified and verified[0].get("status") == "FAILED":
+                    context = repair_context(raw, schedule.cases[tag], verified[0].get("plan_failure") or {},
+                                             declaration_index)
+                    if context:
+                        # Reuse the original history on the next call. Do not accumulate source excerpts.
+                        payload["repair_focus"] = {**repair, **context}
+                        request_messages = [*messages[:-1], {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]
                 print(f"[REPAIR] {repair['case']} | {repair['round']}/{repair['limit']}", flush=True)
             before = monotonic()
             try:
@@ -784,7 +795,7 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                     reply, usage = {"progress": "Controller checking resumed application", "actions": [{"tool": "verify"}]}, {}
                 else:
                     with model_display(f"Implementation step {step}", detailed=model_log):
-                        reply, usage = model.generate(messages, remaining)
+                        reply, usage = model.generate(request_messages, remaining)
             except ValueError as error:
                 messages.append({"role": "user", "content": json.dumps({"format_error": str(error)})})
                 record({"step": step, "format_error": str(error)})

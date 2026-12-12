@@ -55,8 +55,9 @@ Implement functional workflows first and consult references to resolve specific 
 Preserve requirement-backed navigation and breadcrumbs when diagnosing ambiguous test locators.
 Treat test actors as separate browser sessions and follow the site's session rules on navigation.
 Use verify after implementation and repairs. The controller selects frozen cases.
-For repair_focus, compare failed_cases.plan_failure with the original actor, record,
-scope and expected result. When they conflict, preserve the original requirement.
+In repair_focus, use the cited workflow to check the generated step. A selector may
+belong to another workflow. Preserve seed identities and distinguish a selector
+guess from identity_from_source (a profile check bound to the submitted account).
 Trace writes across navigation and reload. Check repair_trial before retrying a
 rejected change. Continue with other cases when one is deferred.
 For CONTRACT_AUDIT_REQUIRED, follow the supplied audit findings and verify again.
