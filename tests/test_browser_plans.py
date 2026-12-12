@@ -1985,6 +1985,17 @@ document.querySelector('#history').onclick = () => setTimeout(() => {{
                           {'op': 'expect', 'target': {'declaration': 'UI-1'}, 'check': 'visible'}]}]}
         validate_plan(raw, contracts, plan)
 
+    def test_binding_retry_locates_declaration_and_slots_without_variable_values(self):
+        for bindings in ({"item": "key"}, {"record title": "missing"}):
+            plan = self.template_plan("Open {record title}", {"key": {"value": "private data"}},
+                                      bindings=bindings)
+            with self.assertRaises(ValueError) as error:
+                validate_plan(self.raw, self.contracts, plan)
+            message = str(error.exception)
+            for part in ("step 2", "UI-1", "record title", "target.bindings"):
+                self.assertIn(part, message)
+            self.assertNotIn("private data", message)
+
     def test_invalid_template_bindings_are_rejected(self):
         for bindings in (None, [], {'unknown slot': 'shelf'}, {'containing shelf name': 'missing'},
                          {'containing shelf name': '${shelf}'}, {'containing shelf name': 5}):

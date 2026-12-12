@@ -680,11 +680,14 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                 if container and container not in declarations:
                     raise ValueError("Unknown declaration container")
                 current = declarations.get(container)
-            if bindings.keys() - names:
-                raise ValueError("Template bindings contain unknown slots")
             missing = sorted(name for name in names if bindings.get(name, name) not in variables)
+            if bindings.keys() - names:
+                hint = (f"use target.bindings to map these exact slots to case variable names: {sorted(names)!r}"
+                        if names else "remove target.bindings; this declaration has no slots")
+                raise ValueError(f"{location} {uid}: Template bindings contain unknown slots; {hint}")
             if missing:
-                raise ValueError("Unbound declaration templates: " + ", ".join(missing) + "; use target.bindings")
+                raise ValueError(f"{location} {uid}: Unbound declaration templates: {missing!r}; "
+                                 "use target.bindings to map each slot to a defined variable name, without ${...}")
             references.update(bindings.get(name, name) for name in names)
         for field in ("role", "name", "text"):
             if field in value and (not isinstance(value[field], str) or not value[field]):
