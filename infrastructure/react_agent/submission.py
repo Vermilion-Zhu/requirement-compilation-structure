@@ -243,6 +243,14 @@ def compile_application(requirements: Path, output: Path, *, playwright_cli: Pat
         report["uncovered_scenarios"] = sorted(contracts["scenario_sources"].keys() - covered)
         report["uncovered_requirements"] = sorted({
             contracts["scenario_sources"][source] for source in report["uncovered_scenarios"]})
+        # Several independent cases can cite one prose source. A surviving case
+        # covers the pointer, but cannot attest to a rejected sibling's outcome.
+        partial = {rid: prose[rid] for rid in sorted({
+            item["requirement_id"] for item in generation.get("unrecovered_siblings", [])
+        }) if prose[rid] in covered}
+        if partial:
+            report["partial_by_requirement"] = partial
+            print(f"[TEST PLAN] Partial prose coverage for {len(partial)} requirements", flush=True)
         record_cases = Counter()
         for case in plan["cases"]:
             identities = set()
@@ -264,6 +272,9 @@ def compile_application(requirements: Path, output: Path, *, playwright_cli: Pat
         suite = None
         if plan["cases"]:
             manifest = compile_plan(requirements, evidence / "tests", plan, require_coverage=False)
+            if partial:
+                manifest["partial_by_requirement"] = partial
+                save_json(evidence / "tests" / "acceptance-manifest.json", manifest)
             report["test_compiler"] = {key: value for key, value in manifest["compiler"].items() if key != "files"}
             if playwright_cli is None and monotonic() < test_deadline:
                 before_browser = monotonic()

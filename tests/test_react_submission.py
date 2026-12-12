@@ -160,6 +160,24 @@ class ReactSubmissionTests(unittest.TestCase):
         self.assertEqual(report["test_generation"]["unrecovered_siblings"], [])
         self.assertLessEqual(self.tests.generate.call_args.args[1], 75)
 
+    def test_failed_sibling_recovery_hands_off_source_without_generated_claims(self):
+        (self.input / "requirements.yaml").write_text(
+            "id: R\ndescription: Show Hello. On dismissal show Goodbye.\n", encoding="utf-8")
+        first = self.plan["cases"][0]
+        bad = {**first, "title": "Unsupported guess", "steps": [{"op": "unsupported"}]}
+        self.tests.generate.side_effect = [({"cases": [first, bad]}, {}), ({"cases": [bad]}, {})]
+        evidence = {"passed": True, "kind": "ACCEPTANCE_PASSED", "requirements": {"R": {"status": "PASSED"}}}
+        with patch("infrastructure.react_agent.submission.BrowserSuite.collect", return_value={"passed": True}):
+            report = self.compile(checker=lambda *_: {"passed": True, "acceptance": evidence})
+        request = self.implementation.generate.call_args_list[0].args[0][0]["content"]
+        self.assertNotIn("Unsupported guess", request)
+        self.assertEqual(json.loads(request)["frozen_acceptance"]["partial_by_requirement"],
+                         {"R": "requirements.yaml#"})
+        self.assertEqual(report["uncovered_scenarios"], [])
+        self.assertEqual(report["status"], "PARTIAL_ACCEPTANCE_PASSED")
+        self.assertFalse(report["behavior_verified"])
+        self.assertEqual(self.tests.generate.call_count, 2)
+
     def test_partial_retry_keeps_other_prose_outcome_from_rejected_batch(self):
         (self.input / "requirements.yaml").write_text(
             "id: R\ndescription: Show Hello. On dismissal show Goodbye.\n", encoding="utf-8")

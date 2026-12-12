@@ -297,6 +297,13 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                 by_requirement.setdefault(requirement_id, []).append(source)
         if by_requirement:
             frozen_acceptance["uncovered_by_requirement"] = by_requirement
+        partial = manifest.get("partial_by_requirement")
+        if partial:
+            uncovered_requirements.update(partial)
+            frozen_acceptance["partial_by_requirement"] = partial
+            frozen_acceptance["partial_review"] = (
+                "Only some proposed tests compiled for these sources. Check every distinct outcome "
+                "against the original requirement while implementing it. A rejected test may be invalid.")
     impact_declarations = [
         {**item, "resolved_accessible_name": resolved_names[item["id"]]} if item["id"] in resolved_names else item
         for item in contracts["ui_declarations"]
