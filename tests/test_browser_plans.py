@@ -1241,6 +1241,14 @@ description: 'Click Save to show "Saved"(role=status) with "Undo"(role=button). 
             variant["title"] = mode
             variant["steps"][0]["url"] = "/" + mode
             plan["cases"].append(variant)
+        for mode, check in (("hidden-only", "contains_text"), ("visible-only", "text"),
+                            ("hidden-target", "text"), ("blocks", "contains_text")):
+            variant = deepcopy(first)
+            variant["title"] = mode
+            target = {"text": "Saved record"} if mode == "hidden-target" else {"role": "region", "name": "Summary"}
+            variant["steps"] = [{"op": "goto", "url": "/" + mode},
+                                {"op": "expect", "target": target, "check": check, "value": "Saved record"}]
+            plan["cases"].append(variant)
         directory = self.root / "lines-browser"
         compile_plan(self.input, directory, plan)
         suite = BrowserSuite(directory, Path(os.environ["REACT_PLAYWRIGHT_CLI"]),
@@ -1252,6 +1260,15 @@ description: 'Click Save to show "Saved"(role=status) with "Undo"(role=button). 
                 self.send_header("Content-Type", "text/html")
                 self.end_headers()
                 mode = self.path.removeprefix("/")
+                summaries = {
+                    "hidden-only": "Pending<span hidden>Saved record</span>",
+                    "visible-only": "Saved record<span hidden>Previous version</span>",
+                    "hidden-target": "<span hidden>Saved record</span>",
+                    "blocks": "<div>Saved</div><div>record</div>",
+                }
+                if mode in summaries:
+                    self.wfile.write(f'<section aria-label="Summary">{summaries[mode]}</section>'.encode())
+                    return
                 self.wfile.write(f"""
 <textarea aria-label="Content"></textarea><button id="save">Save</button>
 <section aria-label="Saved item" hidden><h2>Entry title</h2><div id="body"></div></section>
@@ -1278,13 +1295,16 @@ document.querySelector('#save').onclick = () => {{
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                result = suite(f"http://127.0.0.1:{server.server_port}", self.root / "lines-browser-results", 120)
+                result = suite(f"http://127.0.0.1:{server.server_port}", self.root / "lines-browser-results", 300)
             finally:
                 server.shutdown()
                 thread.join(timeout=5)
+        self.assertIn("cases", result)
         self.assertEqual({case["title"]: case["status"] for case in result["cases"]},
                          {"R / pre-wrap": "PASSED", "R / br": "PASSED",
-                          "R / flat": "FAILED", "R / reversed": "FAILED"})
+                          "R / flat": "FAILED", "R / reversed": "FAILED",
+                          "R / hidden-only": "FAILED", "R / visible-only": "PASSED",
+                          "R / hidden-target": "FAILED", "R / blocks": "PASSED"})
 
     def test_click_rejects_unused_value_that_can_conflict_with_exact_selector(self):
         plan = self.plan()

@@ -515,13 +515,13 @@ async function executeStep(page: Page, step: Step, variables: Record<string, str
         case "contains_text": {
           const expected = value as string;
           const exact = step.check === "text";
+          await expect(locator).toBeVisible();
           if (expected.includes("\n")) {
             const lines = expected.replace(/\r\n/g, "\n").split("\n").map(escapeRegExp).join("\\r?\\n");
             const pattern = exact ? new RegExp(`^${lines}$`) : new RegExp(`(?:^|\\n)${lines}(?:\\n|$)`);
-            await expect(locator).toBeVisible();
             await expect(locator).toHaveText(pattern, { useInnerText: true });
-          } else if (exact) await expect(locator).toHaveText(expected);
-          else await expect(locator).toContainText(expected);
+          } else if (exact) await expect(locator).toHaveText(expected, { useInnerText: true });
+          else await expect(locator).toContainText(expected, { useInnerText: true });
           break;
         }
         case "not_contains_text":
