@@ -1375,7 +1375,7 @@ description: 'Show "Saved"(role=status) with "Undo"(role=button).'
         app_path = "frontend/src/App.tsx"
         baseline, fixed = "export const fixed = false;", "export const fixed = true;"
         verify_action = {"tool": "verify"}
-        for regresses in (False, True):
+        for regresses in (False, "isolated", "swapped", "incomplete", "timeout"):
             with self.subTest(stalled_shared_audit_regresses=regresses):
                 self.output = self.root / f"app_stalled_{regresses}"
                 replies = [
@@ -1392,10 +1392,17 @@ description: 'Show "Saved"(role=status) with "Undo"(role=button).'
                                   {**p2, "status": "FAILED", "plan_failure": {"step": {"number": 2}},
                                    "errors": [{"message": "Shared identity collision"}]},
                               ]}}
-                candidate = evidence("PASSED" if not regresses else "FAILED", "PASSED", "PASSED")
+                candidate = evidence("FAILED" if regresses == "isolated" else "PASSED", "PASSED", "PASSED")
                 shared_ok = evidence("PASSED", "PASSED", "PASSED")
+                if regresses == "swapped":
+                    shared_ok = evidence("FAILED", "PASSED", "PASSED")
+                    shared_ok["acceptance"]["cases"][0]["plan_failure"] = {"step": {"number": 2}}
+                elif regresses == "incomplete":
+                    shared_ok["acceptance"]["cases"].pop(0)
+                elif regresses == "timeout":
+                    shared_ok = {"passed": False, "stage": "budget"}
                 side_effects = [baseline_res, baseline_res, shared_bad, candidate]
-                if not regresses:
+                if regresses != "isolated":
                     side_effects.append(shared_ok)
                 with (patch("infrastructure.react_agent.runner.AcceptanceSchedule.repair_limit", 1),
                       patch("infrastructure.react_agent.runner.startup_check", side_effect=side_effects) as check):

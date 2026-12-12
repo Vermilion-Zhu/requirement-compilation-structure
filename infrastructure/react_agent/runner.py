@@ -569,6 +569,13 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
         extra = outcome.get("acceptance", {})
         status = extra.get("kind") or outcome.get("stage", "VERIFICATION_ERROR")
         passed_tag_set = set(passed_tags)
+        replayed = [case for case in extra.get("cases", []) if case.get("selection_tag") in passed_tag_set]
+        replay_passes = {case["selection_tag"] for case in replayed if case.get("status") == "PASSED"}
+        replay_failures = {case["selection_tag"] for case in replayed if case.get("status") == "FAILED"}
+        complete = (status in {"ACCEPTANCE_PASSED", "ASSERTION_FAILURE"}
+                    and len(replayed) == len(passed_tags)
+                    and replay_passes | replay_failures == passed_tag_set
+                    and (status == "ASSERTION_FAILURE") == bool(replay_failures))
         failures = [case for case in extra.get("cases", []) if case.get("status") == "FAILED"
                     and case.get("selection_tag") in passed_tag_set and case.get("plan_failure")]
         if status != "ASSERTION_FAILURE":
@@ -576,6 +583,7 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
         path = arc / "verification" / f"shared-{uuid4().hex[:12]}.json"
         save_json(path, outcome)
         entry = {"step": step, "source": source, "status": status, "located_failures": len(failures),
+                 "complete": complete, "failed_tags": sorted(replay_failures),
                  "selected_passing": len(passed_tags), "build_reused": reuse_build, "seconds": monotonic() - tick,
                  "report_path": path.relative_to(output).as_posix()}
         report.setdefault("shared_state_checks", []).append(entry)
@@ -625,18 +633,22 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                   else "Frozen case inventory is incomplete" if not complete_inventory
                   else "A previously passing frozen case regressed")
         prior_shared = report.get("contract_audit", {}).get("shared_state_failures") or []
-        post_shared = []
         shared_ok = True
         if healthy and settled and complete_inventory and monotonic_ok and prior_shared:
-            post_shared = replay_shared_state(step, cand_ev, workspace.build_snapshot(), True)
+            # The model sees up to four examples. Compare the full replay by case identity.
+            replay_shared_state(step, cand_ev, workspace.build_snapshot(), True)
             shared_checks = report.get("shared_state_checks", [])
             if shared_checks and shared_checks[-1]["status"] == "TEST_SUITE_CHANGED":
                 shared_ok = False
                 cand_kind = "TEST_SUITE_CHANGED"
                 reason = "Frozen acceptance files changed during shared check"
-            elif len(post_shared) > len(prior_shared):
+            elif len(shared_checks) != 2 or not all(check["complete"] for check in shared_checks):
                 shared_ok = False
-                reason = "Shared-state failures increased"
+                reason = "Shared-state comparison incomplete"
+            elif ((verified_full_snapshot["passing_tags"] - set(shared_checks[0]["failed_tags"]))
+                  & set(shared_checks[1]["failed_tags"])):
+                shared_ok = False
+                reason = "New shared-state failures"
         ok = healthy and settled and complete_inventory and monotonic_ok and shared_ok
         outcome = {"outcome": "committed" if ok else "rolled_back", "reason": reason,
                    "passing_tags": sorted(passing)}
