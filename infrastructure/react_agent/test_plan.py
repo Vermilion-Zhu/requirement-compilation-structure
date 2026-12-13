@@ -104,8 +104,7 @@ For example, "entries":{"openItem":{"source":"requirements.yaml#/children/0/scen
 "arrival":{"role":"heading","name":"${itemTitle}"}}}. Each case defines itemTitle in its own variables.
 Use an arrival target that distinguishes the detail from the list and is absent before the click.
 The compiler expands this into ordinary browser steps. Do not jump from seeing an item title
-in a list to checking its detail. Use contains_text on a named region when the source requires
-content inside it without requiring a standalone text element.
+in a list to checking its detail.
 
 Steps have op and relevant fields. goto uses url (same-origin path), reload has no target.
 For source workflows with different signed-in users, give each a separate session using
@@ -114,26 +113,22 @@ returning to an existing actor retains that session. Without actor, keep using t
 session. All actors share the case's application data and sign in through the visible UI.
 Other steps use target. A target is {role,name}, {text}, or {declaration:"UI-id"}.
 Targets can have within with another target. Role/name matching is exact.
-For a control inside one source-identified record, scope the action's within to that record.
-A named record uses the regular declaration and bindings, either as target for an assertion
-or as within for a control. The declaration supplies its collection and permitted roles.
+Check each outcome at its source-defined owner. When multiple records are displayed,
+locate each by identity and check its values and controls there. Swapping two records'
+different values must fail even if the collection still contains every expected string.
+Use contains_text on the record for embedded text, or {text,within:recordTarget} for
+standalone values. Use collection scope for membership, removal and ordering.
 For a record identified by a table column, use {record:{column:"declared header",value:"case identity"},
 within:{declaration:"table-id"}} only when that table and column are in ui_declarations.
 When the source identifies a record by visible text without such a table declaration, use
 {role:"row",record:{text:"exact identity"}} (or the original record role), scoped to the original collection if given.
-Scope submit actions to the original named form or dialog. Check uniqueness within the
-scope required by the original clause.
-Prefer compiled UI declarations, which enforce declared ownership and default accessible names.
-Use declared targets for explicitly permitted button/link alternatives; the runtime
-considers either within the same scope. Keep each record action scoped to its own
-row/item and each notification action under the original named feedback. For a
-removal, assert absence in the specified collection. Check unrelated views separately.
+Scope submits to the named form or dialog and notification actions to their feedback.
+Prefer declarations for named records, ownership, accessible names and permitted roles.
+Check uniqueness in the required scope and unrelated views separately.
 Declaration targets omit name. If a declaration already supplies container, omit within
 and let the backend apply that ownership. If it supplies container_options, select the
 intended original container with within. Use within for originally unspecified ownership.
 When a parent name repeats, include its source-defined outer scope in the within chain.
-To target an action inside one record in a declared collection, use the exact action
-role/name and nest the named record under that same collection in the within chain.
 Declaration templates such as {title} use the case variable named title.
 For descriptive slots such as {containing shelf name}, supply target bindings mapping
 the exact slot to a case variable, e.g. {"declaration":"UI-id",
