@@ -39,6 +39,22 @@ class ScriptedModel:
 
 
 class ReactAgentTests(unittest.TestCase):
+    def test_repair_context_preserves_effective_alternatives(self):
+        from infrastructure.react_agent.requirements import repair_context
+        source = "requirements.yaml#/scenarios/0"
+        raw = {"scenarios": [{"steps": [{"Then": "Restore resets Threshold to empty or 12."}]}]}
+        case = {"source": source, "scenario_id": source, "source_bound_checks": [5]}
+        step = {"number": 5, "op": "expect", "check": "value", "allowed_values": ["", "12"]}
+        failure = {"source": source, "step": step}
+        context = repair_context(raw, case, failure, {})
+        self.assertNotIn("identity_from_source", context)
+        self.assertEqual(context["generated_step"]["allowed_values"], ["", "12"])
+        failure["step"] = {"number": 4, "op": "click", "target": {"name": "History",
+                           "one_of_roles": ["button", "link", "menuitem"]}}
+        action = repair_context(raw, case, failure, {})["generated_step"]
+        self.assertEqual(action["one_of_roles"], ["button", "link", "menuitem"])
+        self.assertEqual(action["match_count"], 1)
+
     def test_repair_context_separates_source_from_generated_expectations(self):
         from infrastructure.react_agent.requirements import repair_context
         source = "requirements.yaml#/scenarios/0"

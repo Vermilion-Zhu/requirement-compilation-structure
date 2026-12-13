@@ -294,8 +294,10 @@ def repair_context(raw, case, failure, declarations):
         failure = {}
     step = failure.get("step") or {}
     if step:
-        result["generated_step"] = {k: step[k] for k in ("number", "op", "check") if k in step}
+        result["generated_step"] = {k: step[k] for k in ("number", "op", "check", "allowed_values") if k in step}
     target = step.get("target") or {}
+    if target.get("one_of_roles"):
+        result["generated_step"].update(one_of_roles=target["one_of_roles"], match_count=1)
     declaration = declarations.get(target.get("declaration"), {})
     if declaration:
         result["selector_owner"] = declaration["requirement_id"]
@@ -313,7 +315,7 @@ def repair_context(raw, case, failure, declarations):
                for part in steps if isinstance(part, dict)]
     if clauses and all(clauses) and sum(len(v) for clause in clauses for v in clause.values()) <= 1200:
         result["original"] = clauses
-    if step.get("number") in case.get("source_bound_checks", ()):
+    if not step.get("allowed_values") and step.get("number") in case.get("source_bound_checks", ()):
         result["identity_from_source"] = True
     return result
 

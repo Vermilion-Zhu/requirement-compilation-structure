@@ -560,7 +560,6 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                 values = ["" if v == "empty" else v for v in match.groups()]
                 if step["value"] in values:
                     step["allowed_values"] = values
-                    step["_source_bound"] = True
 
     def source_exclusions(scenario_id, targeted_labels):
         """Read only explicit parent-scoped exclusions in the scenario's expected outcomes."""

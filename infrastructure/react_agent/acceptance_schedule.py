@@ -75,8 +75,9 @@ class AcceptanceSchedule:
             owners = {d["requirement_id"] for d in declarations if d["id"] == control["declaration"]}
             candidates = passed_tags
         else:
+            roles = control.get("one_of_roles") or (control.get("role"),)
             owners = {d["requirement_id"] for d in declarations if control.get("name")
-                      and (d["role"], d["label"]) == (control.get("role"), control["name"])}
+                      and d["role"] in roles and d["label"] == control["name"]}
             candidates = peers
         guards = []
         # Common names with many owners provide too little evidence to displace branch guards.

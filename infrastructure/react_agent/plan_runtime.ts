@@ -292,9 +292,16 @@ function pagePath(page: Page): string {
   return url.pathname + hashRoute;
 }
 
+function flexibleRoles(role: Step["navigation_role"]) {
+  if (role === "menu_action") return ["link", "button", "menuitem"];
+  if (role === "either") return ["link", "button"];
+}
+
 function describeStep(step: Step, index: number) {
-  const { op, target, check, key, items, comparison, actor, scope_source, navigation_role, url, width, height } = step;
-  const expected = op === "expect" && !Array.isArray(step.value) ? step.value : undefined;
+  const { op, check, key, items, comparison, actor, scope_source, navigation_role, url, width, height } = step;
+  const roles = flexibleRoles(navigation_role);
+  const target = navigation_role ? { ...step.target, role: roles ? undefined : navigation_role, one_of_roles: roles } : step.target;
+  const expected = op === "expect" && !step.allowed_values && !Array.isArray(step.value) ? step.value : undefined;
   const value = typeof expected === "string" ? expected.slice(0, 240) : expected;
   return { number: index + 1, op, target, check, key, items, comparison, actor, scope_source, navigation_role, url, width, height, value, allowed_values: step.allowed_values };
 }
@@ -459,13 +466,12 @@ async function executeStep(page: Page, step: Step, variables: Record<string, str
   const target = step.target!;
   const requireUniqueRecord = step.op !== "expect" || (step.check !== "hidden" && step.check !== "count");
   const navigationRole = step.navigation_role;
-  const navigationRoles = navigationRole === "menu_action" ? ["link", "button", "menuitem"] : ["link", "button"];
-  const flexible = navigationRole === "either" || navigationRole === "menu_action";
+  const flexible = flexibleRoles(navigationRole);
   const locator = await locate(page, target, variables, declarations, undefined, requireUniqueRecord,
-    flexible ? navigationRoles : navigationRole ? [navigationRole] : undefined);
+    flexible ?? (navigationRole ? [navigationRole] : undefined));
   if (navigationRole) {
     const action = flexible ? locator :
-      await locate(page, target, variables, declarations, undefined, requireUniqueRecord, navigationRoles);
+      await locate(page, target, variables, declarations, undefined, requireUniqueRecord, ["link", "button"]);
     await expect(action, "Expected one navigation action in the declared area").toHaveCount(1);
   }
   switch (step.op) {

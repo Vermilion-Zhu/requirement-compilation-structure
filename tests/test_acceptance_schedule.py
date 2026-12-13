@@ -25,6 +25,10 @@ class AcceptanceScheduleTests(unittest.TestCase):
         self.assertEqual(schedule.repair_guards("payment", step, passed, declarations), ["owner", "login"])
         self.assertEqual(schedule.repair_guards("payment", {}, passed, declarations), ["login", "landing"])
         self.assertEqual(schedule.repair_guards("payment", step, passed[:2], declarations), passed[:2])
+        step = {"target": {"one_of_roles": ["button", "link"], "name": "Class"}}
+        self.assertEqual(schedule.repair_guards("payment", step, passed, declarations), passed[:2])
+        declarations[0]["role"] = "link"
+        self.assertEqual(schedule.repair_guards("payment", step, passed, declarations), ["owner", "login"])
 
     def test_impact_guard_prefers_cases_checking_the_touched_declaration(self):
         schedule = AcceptanceSchedule([

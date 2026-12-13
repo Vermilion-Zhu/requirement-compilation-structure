@@ -2705,6 +2705,7 @@ server.listen(Number(process.env.PORT), "127.0.0.1", () => {
             clause["Then"] = outcome
             compiled, = validate_plan(raw, contracts, plan, _annotate_scope=True)
             self.assertEqual(compiled["steps"][-1].get("allowed_values"), alternatives, outcome)
+            self.assertNotIn("_source_bound", compiled["steps"][-1])
         case["steps"][-1]["allowed_values"] = ["12", "14"]
         with self.assertRaisesRegex(ValueError, "Unknown browser-step"):
             validate_plan(raw, contracts, plan)
