@@ -11,6 +11,8 @@ class AcceptanceSchedule:
     def __init__(self, cases: list[dict]):
         self.cases = {case["selection_tag"]: case for case in cases}
         self.seen = set()
+        self.resume_unseen = False
+        self.interrupted_runs = 0
         self.failed = {}
         self.history = {}
 
@@ -60,7 +62,8 @@ class AcceptanceSchedule:
             return "sample", list(branches.values())[:self.batch_size]
         if active := self.active():
             return "targeted", active[:self.batch_size]
-        if self.failed and (untested := [tag for tag in self.cases if tag not in self.seen]):
+        untested = [tag for tag in self.cases if tag not in self.seen]
+        if untested and (self.failed or (self.resume_unseen and len(untested) >= self.batch_size)):
             return "untested", untested[:self.batch_size]
         return "full", None
 
@@ -102,9 +105,18 @@ class AcceptanceSchedule:
         return next((key for key in candidates if matched_ids.intersection(self.cases[key].get("ui_checks", []))),
                     candidates[0] if candidates else None)
 
-    def observe(self, evidence: dict, *, retain=True) -> None:
+    def observe(self, evidence: dict, *, retain=True, mode=None) -> None:
         if evidence.get("kind") not in {"ACCEPTANCE_PASSED", "ASSERTION_FAILURE"}:
             return
+        # Avoid replaying a long prefix after every fix. A green window returns
+        # to full verification, which must still cover all previous passes.
+        if retain and mode == "full":
+            completed = sum(c.get("status") in {"PASSED", "FAILED"} for c in evidence.get("cases", []))
+            interrupted = evidence["kind"] == "ASSERTION_FAILURE" and 0 < completed < len(self.cases)
+            self.interrupted_runs = self.interrupted_runs + 1 if interrupted else 0
+            self.resume_unseen = self.interrupted_runs >= 2 and completed >= self.batch_size
+        elif retain and mode == "untested":
+            self.resume_unseen = evidence["kind"] == "ASSERTION_FAILURE"
         for case in evidence.get("cases", []):
             tag, status = case.get("selection_tag"), case["status"]
             if tag not in self.cases or status not in {"PASSED", "FAILED"}:

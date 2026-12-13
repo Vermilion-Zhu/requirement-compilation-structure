@@ -58,6 +58,31 @@ class AcceptanceScheduleTests(unittest.TestCase):
         self.assertEqual(schedule.impact_guard("target", {"Summary"}, passed, declarations[:-1]), "preferred")
         self.assertIsNone(schedule.impact_guard("target", {"Summary"}, passed, declarations))
 
+    def test_interrupted_full_resumes_unseen_until_clean_window_then_rechecks_prior_passes(self):
+        schedule = self.make_schedule(40)
+        tags = list(schedule.cases)
+        def observe(mode, selected, failed=None, retain=True):
+            schedule.observe({"kind": "ASSERTION_FAILURE" if failed else "ACCEPTANCE_PASSED",
+                              "cases": [{"selection_tag": tag, "status": "FAILED" if tag == failed else "PASSED"}
+                                        for tag in selected]}, mode=mode, retain=retain)
+        observe("full", tags[:12], tags[11])
+        observe("targeted", [tags[11]])
+        self.assertEqual(schedule.choose(), ("full", None))
+        observe("full", tags[:15], tags[14])
+        self.assertEqual(schedule.choose(), ("targeted", [tags[14]]))
+        observe("targeted", [tags[14]])
+        self.assertEqual(schedule.choose(), ("untested", tags[15:27]))
+        observe("untested", tags[15:17], tags[16])
+        observe("targeted", [tags[16]])
+        observe("untested", tags[17:29], retain=False)
+        self.assertEqual(schedule.choose(), ("untested", tags[17:29]))
+        observe("untested", tags[17:29])
+        self.assertEqual(schedule.choose(), ("full", None))
+        observe("full", tags[:2], tags[1])
+        self.assertEqual(schedule.choose(), ("targeted", [tags[1]]))
+        observe("targeted", [tags[1]])
+        self.assertEqual(schedule.choose(), ("full", None))
+
     def test_case_budget_survives_changes_in_the_failing_step(self):
         schedule = self.make_schedule(15)
         tag = "@arc-case0"

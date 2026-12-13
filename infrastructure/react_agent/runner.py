@@ -687,7 +687,7 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
             if checking_trial:
                 last_trial = judge_trial(step, result)
             rejected = checking_trial and last_trial["outcome"] == "rolled_back"
-            schedule.observe(evidence, retain=not rejected)
+            schedule.observe(evidence, retain=not rejected, mode=mode)
             selection = {"mode": mode, **evidence.get("selection", {}), "deferred": len(schedule.deferred())}
             if exhaustive:
                 selection["exhaustive"] = True
