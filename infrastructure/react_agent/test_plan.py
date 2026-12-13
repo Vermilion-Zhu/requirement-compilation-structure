@@ -316,153 +316,152 @@ def bind_seeded_profile(steps, scenario, declarations, descriptions):
     return bound
 
 
-def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=True, _annotate_scope=False) -> list[dict]:
-    if not isinstance(plan, dict):
-        raise ValueError("A browser-test plan must be an object")
-    cases = deepcopy(plan.get("cases"))
-    if not isinstance(cases, list) or (require_coverage and not cases):
-        raise ValueError("A test plan needs cases")
-    known = set(contracts["implementation_ids"])
-    owners = {item["id"]: item["source"] for item in contracts["contracts"]}
-    descriptions = {item["id"]: str(item.get("description", "")) for item in contracts["contracts"]}
-    scenario_sources = contracts["scenario_sources"]
-    declarations = resolve_names(raw, contracts, plan.get("name_resolutions", {}))
-    def declared_name(declaration):
+class CaseCompiler:
+    """One resolved requirement index per proposal. No case-local state survives a failure."""
+
+    def __init__(self, raw, contracts, resolutions, *, annotate=False):
+        self.raw = raw
+        self.annotate = annotate
+        self.known = set(contracts["implementation_ids"])
+        self.owners = {item["id"]: item["source"] for item in contracts["contracts"]}
+        self.descriptions = {item["id"]: str(item.get("description", "")) for item in contracts["contracts"]}
+        self.scenario_sources = contracts["scenario_sources"]
+        self.declarations = resolve_names(self.raw, contracts, resolutions)
+        self.literals = {}
+        self.named_containers = {}
+        self.link_collections = set()
+        self.scoped_buttons = {}
+        self.declared_columns = {}
+        self.record_collections = set()
+        self.navigation_actions = {}
+        self.navigation_owners = {}
+        self.action_areas = {}
+        self.named_amounts = set()
+        self.global_nav_names = {"global navigation", "main navigation", "primary navigation",
+                            "site navigation", "header navigation", "top navigation", "sidebar"}
+        for declaration in self.declarations.values():
+            label = self.declared_name(declaration)
+            if declaration.get("amount_region_source"):
+                self.named_amounts.add((declaration["requirement_id"], label))
+            if declaration["role"] in CONTAINER_ROLES and not declaration.get("template"):
+                self.action_areas.setdefault(label, []).append(declaration)
+            if declaration["role"] == "navigation":
+                for action in declaration.get("navigation_actions", {}):
+                    self.navigation_actions.setdefault(action, {}).setdefault(label, set())
+                    self.navigation_owners.setdefault(action, {}).setdefault(label, set()).add(declaration["requirement_id"])
+            allowed = {declaration["role"], *declaration.get("role_alternatives", [])}
+            if allowed and allowed <= {"link", "button"} and not declaration.get("template"):
+                for uid in [declaration.get("container"), *(item["container"] for item in declaration.get("container_options", []))]:
+                    parent = self.declarations.get(uid)
+                    if parent and parent["role"] == "navigation":
+                        parent_label = self.declared_name(parent)
+                        self.navigation_actions.setdefault(label, {}).setdefault(parent_label, set()).add(frozenset(allowed))
+                        self.navigation_owners.setdefault(label, {}).setdefault(parent_label, set()).update(
+                            (declaration["requirement_id"], parent["requirement_id"]))
+            if declaration["role"] in {"region", "list", "table", "grid", "treegrid", "group", "feed"} and label:
+                self.record_collections.add((declaration["role"], label))
+            if declaration.get("columns") and not declaration.get("template"):
+                self.declared_columns[(declaration["role"], label)] = declaration["columns"]
+            if declaration.get("destination_role") == "link" and not declaration.get("template"):
+                self.link_collections.add((declaration["role"], label))
+            if declaration["role"] == "button":
+                for owner_id in [declaration.get("container"), *(option["container"] for option in declaration.get("container_options", []))]:
+                    if owner_id:
+                        owner = self.declarations[owner_id]
+                        self.scoped_buttons.setdefault((owner["role"], self.declared_name(owner)), []).append(declaration)
+            if not DECLARATION_SLOT.search(label):
+                if declaration["role"] in CONTAINER_ROLES and not declaration.get("template"):
+                    self.named_containers.setdefault(declaration["label"].casefold(), set()).add((declaration["role"], label))
+                for role in [declaration["role"], *declaration.get("role_alternatives", [])]:
+                    key = (declaration["requirement_id"], role, label)
+                    self.literals.setdefault(key, []).append(declaration)
+
+    def declared_name(self, declaration):
         return declaration.get("resolved_accessible_name", declaration.get("default_accessible_name", declaration["label"]))
 
-    def referenced_declaration(selector):
+    def referenced_declaration(self, selector):
         uid = selector.get("declaration")
-        return declarations.get(uid) if isinstance(uid, str) else None
+        return self.declarations.get(uid) if isinstance(uid, str) else None
 
-    def scope_identity(scope):
+    def scope_identity(self, scope):
         if isinstance(scope, dict):
-            declaration = referenced_declaration(scope)
+            declaration = self.referenced_declaration(scope)
             if declaration:
-                return declaration["role"], declared_name(declaration)
+                return declaration["role"], self.declared_name(declaration)
             role, name = scope.get("role"), scope.get("name")
             if isinstance(role, str) and isinstance(name, str):
                 return playwright_role(role), name
         return None
 
-    seen = set()
-    literals = {}
-    named_containers = {}
-    link_collections = set()
-    scoped_buttons = {}
-    declared_columns = {}
-    record_collections = set()
-    navigation_actions = {}
-    navigation_owners = {}
-    action_areas = {}
-    named_amounts = set()
-    GLOBAL_NAV_NAMES = {"global navigation", "main navigation", "primary navigation",
-                        "site navigation", "header navigation", "top navigation", "sidebar"}
-    for declaration in declarations.values():
-        label = declared_name(declaration)
-        if declaration.get("amount_region_source"):
-            named_amounts.add((declaration["requirement_id"], label))
-        if declaration["role"] in CONTAINER_ROLES and not declaration.get("template"):
-            action_areas.setdefault(label, []).append(declaration)
-        if declaration["role"] == "navigation":
-            for action in declaration.get("navigation_actions", {}):
-                navigation_actions.setdefault(action, {}).setdefault(label, set())
-                navigation_owners.setdefault(action, {}).setdefault(label, set()).add(declaration["requirement_id"])
-        allowed = {declaration["role"], *declaration.get("role_alternatives", [])}
-        if allowed and allowed <= {"link", "button"} and not declaration.get("template"):
-            for uid in [declaration.get("container"), *(item["container"] for item in declaration.get("container_options", []))]:
-                parent = declarations.get(uid)
-                if parent and parent["role"] == "navigation":
-                    parent_label = declared_name(parent)
-                    navigation_actions.setdefault(label, {}).setdefault(parent_label, set()).add(frozenset(allowed))
-                    navigation_owners.setdefault(label, {}).setdefault(parent_label, set()).update(
-                        (declaration["requirement_id"], parent["requirement_id"]))
-        if declaration["role"] in {"region", "list", "table", "grid", "treegrid", "group", "feed"} and label:
-            record_collections.add((declaration["role"], label))
-        if declaration.get("columns") and not declaration.get("template"):
-            declared_columns[(declaration["role"], label)] = declaration["columns"]
-        if declaration.get("destination_role") == "link" and not declaration.get("template"):
-            link_collections.add((declaration["role"], label))
-        if declaration["role"] == "button":
-            for owner_id in [declaration.get("container"), *(option["container"] for option in declaration.get("container_options", []))]:
-                if owner_id:
-                    owner = declarations[owner_id]
-                    scoped_buttons.setdefault((owner["role"], declared_name(owner)), []).append(declaration)
-        if not DECLARATION_SLOT.search(label):
-            if declaration["role"] in CONTAINER_ROLES and not declaration.get("template"):
-                named_containers.setdefault(declaration["label"].casefold(), set()).add((declaration["role"], label))
-            for role in [declaration["role"], *declaration.get("role_alternatives", [])]:
-                key = (declaration["requirement_id"], role, label)
-                literals.setdefault(key, []).append(declaration)
-
-    def scope_chain(scope):
+    def scope_chain(self, scope):
         seen = set()
         while isinstance(scope, dict):
             yield scope
             if "within" in scope:
                 scope = scope["within"]
             else:
-                declaration = referenced_declaration(scope)
+                declaration = self.referenced_declaration(scope)
                 parent = declaration.get("container") if declaration else None
                 if not parent or parent in seen:
                     break
                 seen.add(parent)
                 scope = {"declaration": parent}
 
-    def scope_owners(scope, owners):
+    def scope_owners(self, scope, owners):
         """Match only source-linked owners actually named by the locator chain."""
         matches = set()
-        for target_scope in scope_chain(scope):
+        for target_scope in self.scope_chain(scope):
             uid = target_scope.get("declaration")
-            identity = scope_identity(target_scope) if uid is None else None
+            identity = self.scope_identity(target_scope) if uid is None else None
             matches.update(owner["id"] for owner in owners
-                           if uid == owner["id"] or identity == (owner["role"], declared_name(owner)))
+                           if uid == owner["id"] or identity == (owner["role"], self.declared_name(owner)))
         return matches
 
-    def bind_unnamed_container(selector, rid, location):
+    def bind_unnamed_container(self, selector, rid, location):
         if not isinstance(selector, dict):
             return None
-        declaration = referenced_declaration(selector)
+        declaration = self.referenced_declaration(selector)
         role, name = selector.get("role"), selector.get("name")
         if declaration is None and isinstance(role, str) and isinstance(name, str):
-            candidates = literals.get((rid, playwright_role(role), name), [])
+            candidates = self.literals.get((rid, playwright_role(role), name), [])
             if len(candidates) == 1:
                 declaration = candidates[0]
         if not declaration or not (owner_role := declaration.get("container_role")):
             return None
         scope = selector.setdefault("within", {"role": owner_role})
-        if not any((referenced_declaration(parent) or {}).get("role", parent.get("role")) == owner_role
-                   for parent in scope_chain(scope)):
-            raise ValueError(f"{location}: {declared_name(declaration)!r} belongs inside {owner_role}. "
+        if not any((self.referenced_declaration(parent) or {}).get("role", parent.get("role")) == owner_role
+                   for parent in self.scope_chain(scope)):
+            raise ValueError(f"{location}: {self.declared_name(declaration)!r} belongs inside {owner_role}. "
                              f"Use within for the container required by {declaration['container_source']}.")
         return declaration["container_source"]
 
-    def related_requirement(first_id, second_id):
+    def related_requirement(self, first_id, second_id):
         if first_id == second_id:
             return True
-        first_ptr, second_ptr = owners.get(first_id, ""), owners.get(second_id, "")
+        first_ptr, second_ptr = self.owners.get(first_id, ""), self.owners.get(second_id, "")
         return (not first_ptr.endswith("#") and second_ptr.startswith(first_ptr + "/")) or (
             not second_ptr.endswith("#") and first_ptr.startswith(second_ptr + "/")) or (
             first_ptr.endswith("#") or second_ptr.endswith("#"))
 
-    def scoped_navigation(selector, rid, location):
-        declaration = referenced_declaration(selector) or {}
+    def scoped_navigation(self, selector, rid, location):
+        declaration = self.referenced_declaration(selector) or {}
         role = declaration.get("role", selector.get("role"))
-        name = declared_name(declaration) if declaration else selector.get("name")
+        name = self.declared_name(declaration) if declaration else selector.get("name")
         if role not in {"link", "button"} or not isinstance(name, str) or not name:
             return None
-        options = navigation_actions.get(name, {})
+        options = self.navigation_actions.get(name, {})
         parent = selector.get("within")
         if parent is None and (uid := declaration.get("container")):
             parent = {"declaration": uid}
         if parent is None and len(options) > 1:
-            nav_owners = navigation_owners.get(name, {})
+            nav_owners = self.navigation_owners.get(name, {})
             relevant = [nav for nav in options
-                        if nav.casefold() in GLOBAL_NAV_NAMES
-                        or any(related_requirement(rid, owner_id) for owner_id in nav_owners.get(nav, ()))]
+                        if nav.casefold() in self.global_nav_names
+                        or any(self.related_requirement(rid, owner_id) for owner_id in nav_owners.get(nav, ()))]
             if len(relevant) > 1:
                 raise ValueError(f"{location}: use within for {name!r} to select one navigation area: "
                                  + ", ".join(sorted(relevant)))
-        identity = scope_identity(parent)
+        identity = self.scope_identity(parent)
         if identity is None or identity[0] != "navigation" or not identity[1]:
             return None
         allowed_sets = options.get(identity[1])
@@ -474,7 +473,7 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
             # Separate clauses may name the same undeclared-role action differently; the runtime
             # still requires exactly one link-or-button in that navigation area.
             return next(iter(allowed)) if len(allowed) == 1 else "either"
-        candidates = [declaration] if declaration else literals.get((rid, role, name), [])
+        candidates = [declaration] if declaration else self.literals.get((rid, role, name), [])
         if candidates:
             if any({"link", "button"} <= {item["role"], *item.get("role_alternatives", [])} for item in candidates):
                 return "either"
@@ -483,17 +482,15 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
             return "either"
         return role
 
-    def require_scope_choice(value, declaration):
+    def require_scope_choice(self, value, declaration):
         options = declaration.get("container_options", [])
         if options:
-            containers = [declarations[option["container"]] for option in options]
-            if len(scope_owners(value.get("within"), containers)) != 1:
-                allowed = ", ".join(f'{declared_name(item)} ({item["id"]})' for item in containers)
+            containers = [self.declarations[option["container"]] for option in options]
+            if len(self.scope_owners(value.get("within"), containers)) != 1:
+                allowed = ", ".join(f'{self.declared_name(item)} ({item["id"]})' for item in containers)
                 raise ValueError(f"Select one declared container with within for {declaration['label']!r}: {allowed}")
 
-    def explicit_action_scopes(scenario_id):
-        scenario = resolve_source(raw, scenario_id)
-        clauses = scenario.get("steps") if isinstance(scenario, dict) else None
+    def explicit_action_scopes(self, scenario_id, clauses):
         hints = {}
         for index, clause in enumerate(clauses if isinstance(clauses, list) else []):
             when = clause.get("When") if isinstance(clause, dict) else None
@@ -502,28 +499,26 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                 continue
             name = match["items"].rsplit(" then ", 1)[-1].strip(' "`“”')
             area = match["area"].strip(' "`“”')
-            candidate_roles = {d["role"] for d in action_areas.get(area, [])}
+            candidate_roles = {d["role"] for d in self.action_areas.get(area, [])}
             if len(candidate_roles) == 1:
                 hints.setdefault(name, {})[area] = f"{scenario_id}/steps/{index}/When"
         return hints
 
-    def action_name(step):
+    def action_name(self, step):
         if not isinstance(step, dict) or step.get("op") != "click" or not isinstance(step.get("target"), dict):
             return None
         target = step["target"]
-        declaration = referenced_declaration(target)
+        declaration = self.referenced_declaration(target)
         if declaration:
-            return declared_name(declaration) if declaration["role"] in {"link", "button"} else None
+            return self.declared_name(declaration) if declaration["role"] in {"link", "button"} else None
         return target.get("name") if target.get("role") in ("link", "button") else None
 
-    def required_navigation_clicks(scenario_id, rid):
+    def required_navigation_clicks(self, clauses, rid):
         """Require an explicit navigation action before accepting a plan for that scenario."""
-        scenario = resolve_source(raw, scenario_id)
-        clauses = scenario.get("steps", []) if isinstance(scenario, dict) else []
         directives = [step["When"] for step in clauses if isinstance(step, dict)
                       and isinstance(step.get("When"), str)] if isinstance(clauses, list) else []
         clicks = set()
-        for (requirement, role, name), candidates in literals.items():
+        for (requirement, role, name), candidates in self.literals.items():
             if requirement != rid or role not in {"button", "link"} or len(candidates) != 1:
                 continue
             if candidates[0].get("container_role") != "navigation":
@@ -533,16 +528,16 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                 clicks.add(name)
         return clicks
 
-    def bind_reset_values(steps, outcome):
+    def bind_reset_values(self, steps, outcome):
         """Keep both explicit reset values, only for the field after the named action."""
         action = None
         for step in steps:
             if step["op"] != "expect":
-                action = action_name(step)
+                action = self.action_name(step)
                 continue
             if not action or step.get("check") != "value":
                 continue
-            field = referenced_declaration(step["target"]) or step["target"]
+            field = self.referenced_declaration(step["target"]) or step["target"]
             label = field.get("label") or field.get("name")
             if not label or field.get("template") or field.get("role") not in {"spinbutton", "textbox"}:
                 continue
@@ -556,13 +551,11 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                 if step["value"] in values:
                     step["allowed_values"] = values
 
-    def source_exclusions(scenario_id, targeted_labels):
+    def source_exclusions(self, scenario_id, source_steps, targeted_labels):
         """Read only explicit parent-scoped exclusions in the scenario's expected outcomes."""
         if not targeted_labels:
             return {}
-        scenario = resolve_source(raw, scenario_id)
         exclusions = {}
-        source_steps = scenario.get("steps") if isinstance(scenario, dict) else None
         for offset, source_step in enumerate(source_steps if isinstance(source_steps, list) else []):
             then = source_step.get("Then") if isinstance(source_step, dict) else None
             if not isinstance(then, str):
@@ -573,44 +566,44 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                     # Repeated assertions about a child cannot be paired by name alone.
                     if targeted_labels.count(child) != 1:
                         continue
-                    for identity in sorted(named_containers.get(owner, ())):
+                    for identity in sorted(self.named_containers.get(owner, ())):
                         exclusions.setdefault(child, {})[identity] = f"{scenario_id}/steps/{offset}/Then"
         return exclusions
 
-    def exclusion_label(step):
+    def exclusion_label(self, step):
         if not isinstance(step, dict) or step.get("op") != "expect" or step.get("check") != "not_contains_text":
             return None
         selector = step.get("target")
         if not isinstance(selector, dict):
             return None
-        declaration = referenced_declaration(selector)
+        declaration = self.referenced_declaration(selector)
         role = declaration["role"] if declaration else selector.get("role")
         label = declaration["label"] if declaration else selector.get("name")
         if not isinstance(role, str) or role not in CONTAINER_ROLES or not isinstance(label, str):
             return None
         return label.casefold()
 
-    def bind_exclusion(step, choices, scenario_id, index):
+    def bind_exclusion(self, step, choices, scenario_id, index):
         selector = step["target"]
         if "within" not in selector and len(choices) == 1:
             role, name = next(iter(choices))
             selector["within"] = {"role": role, "name": name}
-        source = choices.get(scope_identity(selector.get("within")))
+        source = choices.get(self.scope_identity(selector.get("within")))
         if source is None:
-            label = exclusion_label(step)
+            label = self.exclusion_label(step)
             expected = ", ".join(repr(name) for _, name in choices)
             raise ValueError(f"{scenario_id}, step {index}: exclusion for {label!r} must use within "
                              f"for the parent named in the source: {expected}.")
         return source
 
-    def target(value, variables, used, rid, *, location="target"):
+    def target(self, value, variables, used, rid, *, location="target"):
         if not isinstance(value, dict):
             raise ValueError("A UI action needs a target")
         fields = {"role", "name", "text", "declaration", "within", "bindings", "record"}
         if unknown := sorted(set(value) - fields):
             raise ValueError(f"{location}: Unknown target options {', '.join(map(repr, unknown))}; "
                              "use role/name, text, a declaration, or a source-declared record")
-        source_declaration = referenced_declaration(value)
+        source_declaration = self.referenced_declaration(value)
         if source_declaration and source_declaration.get("record_identity"):
             value.setdefault("record", True)
         record = value.get("record")
@@ -625,58 +618,58 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
         if isinstance(role, str):
             value["role"] = role = playwright_role(role)
         if isinstance(role, str) and isinstance(label, str):
-            candidates = literals.get((rid, role, label), [])
+            candidates = self.literals.get((rid, role, label), [])
             if len(candidates) == 1:
                 declared = candidates[0]
                 scope = value.get("within")
                 if "container" in declared and "within" in value:
-                    parent = declarations[declared["container"]]
-                    parent_name = declared_name(parent)
-                    scope_id = scope_identity(scope)
+                    parent = self.declarations[declared["container"]]
+                    parent_name = self.declared_name(parent)
+                    scope_id = self.scope_identity(scope)
                     distinct_dialog = (parent["role"] == "dialog" and scope_id is not None
                                        and scope_id[0] == "dialog" and bool(scope_id[1]) and scope_id[1] != parent_name
-                                       and any(other["role"] == declared["role"] and declared_name(other) == label
-                                               and (owner := declarations.get(other.get("container")))
-                                               and owner["role"] == "dialog" and declared_name(owner) == scope_id[1]
-                                               for other in declarations.values()))
-                    if not distinct_dialog and not scope_owners(scope, [parent]):
+                                       and any(other["role"] == declared["role"] and self.declared_name(other) == label
+                                               and (owner := self.declarations.get(other.get("container")))
+                                               and owner["role"] == "dialog" and self.declared_name(owner) == scope_id[1]
+                                               for other in self.declarations.values()))
+                    if not distinct_dialog and not self.scope_owners(scope, [parent]):
                         raise ValueError(f"Target scope disagrees with the declared container for {label!r}: "
                                          f"include {parent['role']} {parent_name!r} ({parent['id']}) in the within chain.")
-                require_scope_choice(value, declared)
+                self.require_scope_choice(value, declared)
                 if ("container" in declared or declared.get("role_alternatives")) and "within" not in value:
                     value["declaration"] = declared["id"]
                     del value["role"], value["name"]
         references = set()
         if "declaration" in value:
             uid = value["declaration"]
-            if not isinstance(uid, str) or uid not in declarations:
+            if not isinstance(uid, str) or uid not in self.declarations:
                 raise ValueError("Unknown UI declaration")
-            declaration = declarations[uid]
+            declaration = self.declarations[uid]
             if "name" in value:
                 raise ValueError("Declared names and ownership come from the compiled contract: " + json.dumps(value))
             if "within" in value and (owner := declaration.get("container")):
-                parent = declarations[owner]
-                name = declared_name(parent)
+                parent = self.declarations[owner]
+                name = self.declared_name(parent)
                 scope = value["within"]
                 direct_scope = ({key: item for key, item in scope.items() if key != "within"}
                                 if isinstance(scope, dict) else {})
                 same_owner = direct_scope == {"declaration": owner} or (
                     not parent.get("template") and direct_scope == {"role": parent["role"], "name": name})
-                scope_key = scope_identity(scope)
+                scope_key = self.scope_identity(scope)
                 reused_for_another_record = (
                     declaration["requirement_id"] != rid and parent["role"] in {"region", "row", "listitem"}
                     and scope_key
                     and scope_key[0] == parent["role"] and bool(scope_key[1]))
-                scoped_declaration = referenced_declaration(scope) if isinstance(scope, dict) else None
+                scoped_declaration = self.referenced_declaration(scope) if isinstance(scope, dict) else None
                 inside_record = isinstance(scope, dict) and (
                     "record" in scope or (scoped_declaration and scoped_declaration.get("record_identity"))) and bool(
-                    scope_owners(scope, [parent]))
+                    self.scope_owners(scope, [parent]))
                 if not same_owner and not reused_for_another_record and not inside_record:
                     raise ValueError(f"Declared names and ownership come from the compiled contract: "
                                      f"use the declared container {name!r} ({owner}) for {declaration['label']!r}.")
                 if same_owner and "within" not in scope and record is not True:
                     del value["within"]
-            require_scope_choice(value, declaration)
+            self.require_scope_choice(value, declaration)
             bindings = value.get("bindings", {})
             if not isinstance(bindings, dict) or any(not isinstance(key, str) or not isinstance(item, str)
                                                      for key, item in bindings.items()):
@@ -691,16 +684,16 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                     raise ValueError(f"{location}: Unsupported Playwright role {current['role']!r} "
                                      f"in declaration {current['id']}")
                 used.add(current["id"])
-                name = declared_name(current)
+                name = self.declared_name(current)
                 slots = DECLARATION_SLOT.findall(name)
                 remainder = DECLARATION_SLOT.sub("", name)
                 if "{" in remainder or "}" in remainder or any(not slot.strip() for slot in slots):
                     raise ValueError("Malformed declaration template")
                 names.update(slots)
                 container = current.get("container")
-                if container and container not in declarations:
+                if container and container not in self.declarations:
                     raise ValueError("Unknown declaration container")
-                current = declarations.get(container)
+                current = self.declarations.get(container)
             missing = sorted(name for name in names if bindings.get(name, name) not in variables)
             if bindings.keys() - names:
                 hint = (f"use target.bindings to map these exact slots to case variable names: {sorted(names)!r}"
@@ -721,12 +714,12 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
         for field in ("name", "text"):
             references.update(VARIABLE.findall(value.get(field, "")))
         if "within" in value:
-            references.update(target(value["within"], variables, used, rid, location=f"{location}.within"))
+            references.update(self.target(value["within"], variables, used, rid, location=f"{location}.within"))
         if record is True:
-            declaration = referenced_declaration(value)
+            declaration = self.referenced_declaration(value)
             if not declaration or declaration["role"] not in RECORD_ROLES:
                 raise ValueError("A named record needs a declared record target")
-            if "within" in value and scope_identity(value["within"]) not in record_collections:
+            if "within" in value and self.scope_identity(value["within"]) not in self.record_collections:
                 raise ValueError("Use the named record's declared collection")
         elif text_record:
             label = record["text"]
@@ -738,29 +731,26 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
             if (not isinstance(record, dict) or record.keys() != {"column", "value"}
                     or any(not isinstance(text, str) or not text.strip() for text in record.values())):
                 raise ValueError("A record target needs a column and a nonempty identity value")
-            if record["column"] not in declared_columns.get(scope_identity(value.get("within")), ()):
+            if record["column"] not in self.declared_columns.get(self.scope_identity(value.get("within")), ()):
                 raise ValueError(f"{location}: A record action needs a source-declared table and column; for an "
                                  "identity stated as visible text, use {role:\"row\",record:{text:\"exact identity\"}} "
                                  "with the original record role")
             references.update(VARIABLE.findall(record["value"]))
         return references
 
-    for case in cases:
+    def compile_case(self, case, entries):
+        case = deepcopy(case)
         if (not isinstance(case, dict) or not isinstance(case.get("requirement_id"), str)
-                or case["requirement_id"] not in known or not isinstance(case.get("title"), str) or not case["title"]):
+                or case["requirement_id"] not in self.known or not isinstance(case.get("title"), str) or not case["title"]):
             raise ValueError("Each case needs a known requirement and title")
-        identity = (case["requirement_id"], case["title"])
-        if identity in seen:
-            raise ValueError("Case titles must be unique within a requirement")
-        seen.add(identity)
         source = case.get("source", "")
-        owner = owners[case["requirement_id"]]
+        owner = self.owners[case["requirement_id"]]
         if not isinstance(source, str) or not (source == owner or source.startswith(owner + "/")):
             raise ValueError("A case must cite its original requirement")
-        resolve_source(raw, source)
-        source_owner = max((pointer for pointer in owners.values()
+        cited = resolve_source(self.raw, source)
+        source_owner = max((pointer for pointer in self.owners.values()
                             if source == pointer or source.startswith(pointer + "/")), key=len)
-        scenario_id = next((pointer for pointer, rid in scenario_sources.items() if rid == case["requirement_id"]
+        scenario_id = next((pointer for pointer, rid in self.scenario_sources.items() if rid == case["requirement_id"]
                             and (source == pointer or source.startswith(pointer + "/"))), None)
         if source_owner != owner or scenario_id is None:
             raise ValueError("A case must cite its assigned original scenario")
@@ -784,19 +774,21 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
             raise ValueError("Each case needs steps")
         if not isinstance(steps[0], dict) or steps[0].get("op") != "goto":
             raise ValueError("Each fresh browser case must start with navigation")
-        case["steps"] = steps = expand_entry_steps(steps, plan.get("entries"), raw)
-        bound = bind_seeded_profile(steps, resolve_source(raw, scenario_id), declarations, descriptions)
+        case["steps"] = steps = expand_entry_steps(steps, entries, self.raw)
+        scenario = cited if source == scenario_id else resolve_source(self.raw, scenario_id)
+        original_steps = scenario.get("steps") if isinstance(scenario, dict) else None
+        bound = bind_seeded_profile(steps, scenario, self.declarations, self.descriptions)
         used = set()
         unique_names = {name for name, item in variables.items() if item.get("unique")}
         supplied_variables = set()
         number_baselines = set()
         observed_deltas = []
         assertions = 0
-        targeted_labels = [label for step in steps if (label := exclusion_label(step)) is not None]
-        exclusions = source_exclusions(scenario_id, targeted_labels)
-        action_scopes = explicit_action_scopes(scenario_id)
-        actions = [action_name(step) for step in steps] if action_scopes else []
-        navigation_clicks = required_navigation_clicks(scenario_id, case["requirement_id"])
+        targeted_labels = [label for step in steps if (label := self.exclusion_label(step)) is not None]
+        exclusions = self.source_exclusions(scenario_id, original_steps, targeted_labels)
+        action_scopes = self.explicit_action_scopes(scenario_id, original_steps)
+        actions = [self.action_name(step) for step in steps] if action_scopes else []
+        navigation_clicks = self.required_navigation_clicks(original_steps, case["requirement_id"])
         for index, step in enumerate(steps, 1):
             operation = step.get("op") if isinstance(step, dict) else None
             if not isinstance(operation, str) or operation not in ACTIONS:
@@ -821,8 +813,8 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                 fields.add("items")
             if set(step) - fields:
                 raise ValueError("Unknown browser-step options")
-            choices = exclusions.get(exclusion_label(step)) if exclusions else None
-            scope_source = bind_exclusion(step, choices, scenario_id, index) if choices else None
+            choices = exclusions.get(self.exclusion_label(step)) if exclusions else None
+            scope_source = self.bind_exclusion(step, choices, scenario_id, index) if choices else None
             if step["op"] == "goto":
                 url = step.get("url")
                 if not isinstance(url, str) or not url.startswith("/") or url.startswith("//") or "\\" in url:
@@ -842,57 +834,57 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                 if url_expect and "target" in step:
                     raise ValueError(f"{scenario_id}, step {index}: URL assertions check the current page path without target")
                 if not targetless_press and not url_expect:
-                    name = action_name(step) if action_scopes else None
+                    name = self.action_name(step) if action_scopes else None
                     if isinstance(name, str) and len(areas := action_scopes.get(name, {})) == 1 and actions.count(name) == 1:
                         area, scope_source = next(iter(areas.items()))
-                        candidates = action_areas[area]
-                        declaration = referenced_declaration(selector) or {}
+                        candidates = self.action_areas[area]
+                        declaration = self.referenced_declaration(selector) or {}
                         scope = selector.get("within") if isinstance(selector, dict) else None
                         if scope is None and (owner_id := declaration.get("container")):
                             scope = {"declaration": owner_id}
                         record_scoped = isinstance(scope, dict) and (
-                            "record" in scope or (referenced_declaration(scope) or {}).get("record_identity"))
+                            "record" in scope or (self.referenced_declaration(scope) or {}).get("record_identity"))
                         if scope is None:
                             selector["within"] = {"role": candidates[0]["role"], "name": area}
                         elif record_scoped and "within" not in scope and not (
-                                referenced_declaration(scope) or {}).get("container"):
+                                self.referenced_declaration(scope) or {}).get("container"):
                             scope["within"] = {"role": candidates[0]["role"], "name": area}
-                        elif not scope_owners(scope, candidates):
+                        elif not self.scope_owners(scope, candidates):
                             raise ValueError(f"{scenario_id}, step {index}: {name!r} uses {area!r} in the scenario. "
                                              "Supply that scope with within.")
                     if (operation == "expect" and isinstance(selector, dict) and "within" in selector
                             and selector.get("role") == "generic" and isinstance(selector.get("name"), str)
-                            and (rid, selector["name"]) in named_amounts):
+                            and (rid, selector["name"]) in self.named_amounts):
                         selector["role"] = "region"
                     checks_entry = operation == "click" or (operation == "expect" and step.get("check") == "visible")
                     if checks_entry:
-                        owner_source = bind_unnamed_container(selector, rid, f"{scenario_id}, step {index}")
+                        owner_source = self.bind_unnamed_container(selector, rid, f"{scenario_id}, step {index}")
                         scope_source = scope_source or owner_source
                         if owner_source and operation == "click":
-                            navigation_clicks.discard(action_name(step))
-                    references = target(selector, variables, used, rid, location=f"step {index}: target")
+                            navigation_clicks.discard(self.action_name(step))
+                    references = self.target(selector, variables, used, rid, location=f"step {index}: target")
                     if checks_entry and "within" not in selector and not selector.get("record"):
-                        local = referenced_declaration(selector)
+                        local = self.referenced_declaration(selector)
                         if not local:
-                            matches = literals.get((rid, selector.get("role"), selector.get("name")), [])
+                            matches = self.literals.get((rid, selector.get("role"), selector.get("name")), [])
                             local = matches[0] if len(matches) == 1 else None
                         if local and local["requirement_id"] == rid and (hint := local.get("default_container")):
                             selector["within"] = {"declaration": hint["declaration"]}
                             used.add(hint["declaration"])
                             scope_source = hint["source"]
                     if checks_entry:
-                        role = scoped_navigation(selector, rid, f"{scenario_id}, step {index}")
-                        if role and _annotate_scope:
+                        role = self.scoped_navigation(selector, rid, f"{scenario_id}, step {index}")
+                        if role and self.annotate:
                             step["navigation_role"] = role
                     if step["op"] == "click":
                         name = selector.get("name")
-                        scope = scope_identity(selector.get("within"))
-                        if (selector.get("role") in {"button", "link"} and name and scope in link_collections
-                                and (rid, "button", name) not in literals
-                                and not any(item.get("template") or declared_name(item) == name
-                                            for item in scoped_buttons.get(scope, []))):
+                        scope = self.scope_identity(selector.get("within"))
+                        if (selector.get("role") in {"button", "link"} and name and scope in self.link_collections
+                                and (rid, "button", name) not in self.literals
+                                and not any(item.get("template") or self.declared_name(item) == name
+                                            for item in self.scoped_buttons.get(scope, []))):
                             selector["role"] = "link"
-                            if _annotate_scope:
+                            if self.annotate:
                                 step["unique_destination"] = True
                     if step["op"] in {"click", "dblclick"}:
                         if "value" in step:
@@ -918,7 +910,7 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                 if not isinstance(check, str) or check not in ASSERTIONS:
                     raise ValueError("Unknown browser assertion")
                 selector = step.get("target") or {}
-                declaration = referenced_declaration(selector) if selector else None
+                declaration = self.referenced_declaration(selector) if selector else None
                 role = declaration["role"] if declaration else selector.get("role")
                 if check == "value" and role == "status":
                     step["check"] = check = "text"
@@ -946,7 +938,7 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                     raise ValueError("Count assertions need nonnegative integers")
                 if record_check:
                     scope = step["target"]
-                    declaration = declarations.get(scope.get("declaration"))
+                    declaration = self.declarations.get(scope.get("declaration"))
                     role = declaration["role"] if declaration else scope.get("role")
                     named_region = role == "region" and (declaration or scope.get("name"))
                     if role not in {"table", "grid", "treegrid"} and not named_region:
@@ -961,7 +953,7 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                         raise ValueError("Record keys need distinct expected identities")
                 elif order_check:
                     scope = step["target"]
-                    scope_declaration = declarations.get(scope.get("declaration"))
+                    scope_declaration = self.declarations.get(scope.get("declaration"))
                     scope_role = scope_declaration["role"] if scope_declaration else scope.get("role")
                     valid_scope = scope_role in {"region", "list", "group", "feed", "table", "grid", "treegrid"}
                     if not valid_scope and (check != "relative_order" or scope_role != "navigation"):
@@ -977,7 +969,7 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                             raise ValueError("Numeric order needs a nondecreasing or nonincreasing comparison")
                         items = [items]
                     for position, item in enumerate(items, 1):
-                        target(item, variables, used, case["requirement_id"], location=f"step {index}: item {position}")
+                        self.target(item, variables, used, case["requirement_id"], location=f"step {index}: item {position}")
                     if len({json.dumps(item, sort_keys=True) for item in items}) != len(items):
                         raise ValueError("Relative order needs distinct record targets")
                 elif check in {"integer_at_least", "integer_at_most"}:
@@ -1000,9 +992,9 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
             missing = set(VARIABLE.findall(json.dumps(step, ensure_ascii=False))) - variables.keys()
             if missing:
                 raise ValueError("Undefined case variables: " + ", ".join(sorted(missing)))
-            if _annotate_scope and scope_source:
+            if self.annotate and scope_source:
                 step["scope_source"] = scope_source
-        if _annotate_scope:
+        if self.annotate:
             for check in bound:
                 check["_source_bound"] = True
         if not assertions:
@@ -1010,8 +1002,6 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
         if navigation_clicks:
             raise ValueError(f"{scenario_id}: the test must click the navigation control named in the When clause: "
                              + ", ".join(sorted(navigation_clicks)) + ". Opening its URL is insufficient.")
-        scenario = resolve_source(raw, scenario_id)
-        original_steps = scenario.get("steps") if isinstance(scenario, dict) else None
         if isinstance(original_steps, list):
             sizes = {(step["width"], step["height"]) for step in steps if step["op"] == "viewport"}
             for clause in original_steps:
@@ -1024,8 +1014,8 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                             raise ValueError(f"{scenario_id}: original action requires a viewport of {width}×{height}")
                 then = clause.get("Then")
                 if isinstance(then, str):
-                    if _annotate_scope and len(original_steps) == 1 and "resets " in then and " or " in then:
-                        bind_reset_values(steps, then)
+                    if self.annotate and len(original_steps) == 1 and "resets " in then and " or " in then:
+                        self.bind_reset_values(steps, then)
                     offsets = [int(magnitude) * (1 if sign == "+" else -1)
                                for sign, magnitude in BASELINE_OFFSET.findall(then)]
                     for offset in offsets:
@@ -1056,14 +1046,31 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                     s.update(op="expect", check="visible")
                     del s["key"]
         case["ui_checks"] = sorted(used)
+        return case
+
+
+def _compile_cases(raw, contracts, plan, require_coverage, annotate):
+    if not isinstance(plan, dict):
+        raise ValueError("A browser-test plan must be an object")
+    candidates = plan.get("cases")
+    if not isinstance(candidates, list) or (require_coverage and not candidates):
+        raise ValueError("A test plan needs cases")
+    compiler = CaseCompiler(raw, contracts, plan.get("name_resolutions", {}), annotate=annotate)
+    cases = [compiler.compile_case(case, plan.get("entries")) for case in candidates]
+    if len({(c["requirement_id"], c["title"]) for c in cases}) != len(cases):
+        raise ValueError("Case titles must be unique within a requirement")
     if require_coverage:
-        missing_requirements = known - {case["requirement_id"] for case in cases}
+        missing_requirements = compiler.known - {case["requirement_id"] for case in cases}
         if missing_requirements:
             raise ValueError("Missing requirement cases: " + ", ".join(sorted(missing_requirements)))
-        missing = scenario_sources.keys() - {case["scenario_id"] for case in cases}
+        missing = compiler.scenario_sources.keys() - {case["scenario_id"] for case in cases}
         if missing:
             raise ValueError("Missing scenario cases: " + ", ".join(sorted(missing)))
-    return cases
+    return cases, compiler.declarations
+
+
+def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=True, _annotate_scope=False) -> list[dict]:
+    return _compile_cases(raw, contracts, plan, require_coverage, _annotate_scope)[0]
 
 
 def preserve_multiline_content(steps: list[dict]) -> list[dict]:
@@ -1281,10 +1288,9 @@ def reconcile_undeclared_action_roles(cases: list[dict], declarations: dict) -> 
 def compile_plan(requirements: Path, output: Path, plan: dict, *, require_coverage=True) -> dict:
     """Produce code and its evidence manifest from the same validated case objects."""
     raw, contracts = compile_requirements(requirements)
-    cases = validate_plan(raw, contracts, plan, require_coverage=require_coverage, _annotate_scope=True)
+    cases, declarations = _compile_cases(raw, contracts, plan, require_coverage, True)
     if not cases:
         raise ValueError("A compiled test suite needs at least one valid case")
-    declarations = resolve_names(raw, contracts, plan.get("name_resolutions", {}))
     reconcile_undeclared_action_roles(cases, declarations)
     source_bound = {}
     for case in cases:

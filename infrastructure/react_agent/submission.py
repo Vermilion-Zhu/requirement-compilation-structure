@@ -13,7 +13,7 @@ from openai import APIError
 from infrastructure.react_agent.browser_tools import prepare_browser
 from infrastructure.react_agent.requirements import compile_requirements
 from infrastructure.react_agent.runner import ConversationModel, run
-from infrastructure.react_agent.test_plan import PLAN_INSTRUCTIONS, compile_plan, resolve_names, validate_plan
+from infrastructure.react_agent.test_plan import CaseCompiler, PLAN_INSTRUCTIONS, compile_plan
 from infrastructure.react_agent.verification import BrowserSuite
 from infrastructure.utils.files import save_json
 from infrastructure.utils.presentation.model_io import model_display
@@ -51,10 +51,8 @@ def accept_cases(raw, contracts, proposal, plan):
     if not isinstance(proposal, dict) or not isinstance(proposal.get("cases"), list):
         return ["A test plan needs a cases list"]
     proposed_names = proposal.get("name_resolutions", {})
-    try:
-        resolve_names(raw, contracts, proposed_names)
-    except ValueError as error:
-        return [str(error)]
+    if not isinstance(proposed_names, dict):
+        return ["Name resolutions must be a mapping"]
     names = plan["name_resolutions"]
     previously_used = {uid for case in plan["cases"] for uid in case["ui_checks"]}
     conflicts = [uid for uid, value in proposed_names.items()
@@ -64,21 +62,17 @@ def accept_cases(raw, contracts, proposal, plan):
     resolutions = {**names, **proposed_names}
     titles = {(case["requirement_id"], case["title"]) for case in plan["cases"]}
     errors = []
-    candidates = proposal["cases"]
-    entries = proposal.get("entries")
     try:
-        valid = validate_plan(raw, contracts, {"cases": candidates, "name_resolutions": resolutions, "entries": entries},
-                              require_coverage=False)
-    except ValueError:
-        valid = []
-        for index, candidate in enumerate(candidates, 1):
-            try:
-                valid.extend(validate_plan(raw, contracts, {"cases": [candidate], "name_resolutions": resolutions, "entries": entries},
-                                           require_coverage=False))
-            except ValueError as error:
-                source = candidate.get("source") if isinstance(candidate, dict) else None
-                errors.append(f"Case {index} ({source}): {error}")
-    for case in valid:
+        compiler = CaseCompiler(raw, contracts, resolutions)
+    except ValueError as error:
+        return [str(error)]
+    for index, candidate in enumerate(proposal["cases"], 1):
+        try:
+            case = compiler.compile_case(candidate, proposal.get("entries"))
+        except ValueError as error:
+            source = candidate.get("source") if isinstance(candidate, dict) else None
+            errors.append(f"Case {index} ({source}): {error}")
+            continue
         key = (case["requirement_id"], case["title"])
         if key in titles:
             errors.append(f"{case['source']}: Case titles must be unique within a requirement")

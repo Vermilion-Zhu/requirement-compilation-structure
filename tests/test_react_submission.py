@@ -16,6 +16,29 @@ from infrastructure.react_agent.browser_tools import prepare_browser
 
 
 class ReactSubmissionTests(unittest.TestCase):
+    def test_mixed_batch_builds_one_index_and_only_reserves_valid_titles(self):
+        from infrastructure.react_agent import test_plan
+        from infrastructure.react_agent.submission import accept_cases
+        raw, contracts = compile_requirements(self.input)
+        source = "requirements.yaml#"
+        def case(title, op):
+            return {"requirement_id": "R", "title": title, "source": source, "steps": [
+                {"op": "goto", "url": "/"}, {"op": op, "check": "visible", "target": {"text": "Hello"}}]}
+        proposal = {"cases": [case("A", "bad"), case("A", "expect"), case("B", "expect"),
+                              case("C", "bad"), case("B", "expect")]}
+        original = json.dumps(proposal)
+        plan = {"cases": [], "name_resolutions": {}}
+        with patch.object(test_plan, "resolve_names", wraps=test_plan.resolve_names) as resolve:
+            errors = accept_cases(raw, contracts, proposal, plan)
+        self.assertEqual([c["title"] for c in plan["cases"]], ["A", "B"])
+        self.assertEqual(len(errors), 3)
+        self.assertIn("Case 1", errors[0])
+        self.assertIn("Case 4", errors[1])
+        self.assertEqual(json.dumps(proposal), original)
+        self.assertEqual(resolve.call_count, 1)
+        with self.assertRaisesRegex(ValueError, "Unknown browser-test operation"):
+            test_plan.validate_plan(raw, contracts, proposal)
+
     def setUp(self):
         self.temporary = TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
