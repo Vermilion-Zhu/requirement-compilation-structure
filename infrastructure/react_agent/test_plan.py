@@ -538,6 +538,30 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                 clicks.add(name)
         return clicks
 
+    def bind_reset_values(steps, outcome):
+        """Keep both explicit reset values, only for the field after the named action."""
+        action = None
+        for step in steps:
+            if step["op"] != "expect":
+                action = action_name(step)
+                continue
+            if not action or step.get("check") != "value":
+                continue
+            field = referenced_declaration(step["target"]) or step["target"]
+            label = field.get("label") or field.get("name")
+            if not label or field.get("template") or field.get("role") not in {"spinbutton", "textbox"}:
+                continue
+            literal = r"(empty|-?\d+)"
+            pattern = (rf"(?:^|[.;]\s+){re.escape(action)} "
+                       rf"(?:restores [^.;]+?, and )?resets {re.escape(label)} to "
+                       rf"{literal} or {literal}\.?\s*$")
+            match = re.search(pattern, outcome)
+            if match:
+                values = ["" if v == "empty" else v for v in match.groups()]
+                if step["value"] in values:
+                    step["allowed_values"] = values
+                    step["_source_bound"] = True
+
     def source_exclusions(scenario_id, targeted_labels):
         """Read only explicit parent-scoped exclusions in the scenario's expected outcomes."""
         if not targeted_labels:
@@ -1006,6 +1030,8 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                             raise ValueError(f"{scenario_id}: original action requires a viewport of {width}×{height}")
                 then = clause.get("Then")
                 if isinstance(then, str):
+                    if _annotate_scope and len(original_steps) == 1 and "resets " in then and " or " in then:
+                        bind_reset_values(steps, then)
                     offsets = [int(magnitude) * (1 if sign == "+" else -1)
                                for sign, magnitude in BASELINE_OFFSET.findall(then)]
                     for offset in offsets:
@@ -1027,6 +1053,14 @@ def validate_plan(raw: dict, contracts: dict, plan: dict, *, require_coverage=Tr
                     for pattern, check in ((VIEWPORT_OUTCOME, "in_viewport"), (KEYBOARD_FOCUS_OUTCOME, "focused")):
                         if pattern.search(then) and not any(step.get("check") == check for step in steps):
                             raise ValueError(f"{scenario_id}: use {check} for the corresponding original outcome")
+        if number_baselines:
+            # An unused snapshot cannot establish a delta. Keep the target check
+            # without imposing the numeric parser's format on compound displays.
+            consumed = {s["key"] for s in steps if s.get("check") == "number_delta" and s["op"] == "expect"}
+            for s in steps:
+                if s["op"] == "remember_number" and s["key"] not in consumed:
+                    s.update(op="expect", check="visible")
+                    del s["key"]
         case["ui_checks"] = sorted(used)
     if require_coverage:
         missing_requirements = known - {case["requirement_id"] for case in cases}
@@ -1109,8 +1143,58 @@ def guard_view_transitions(case: dict, declarations: dict) -> None:
     case["steps"] = steps
 
 
+def reconcile_shared_clicks(cases: list[dict], declarations: dict) -> None:
+    """Compare simple clicks after the same declared opener even if setup paths differ."""
+    roles = {}
+    for d in declarations.values():
+        if not d.get("template"):
+            label = d.get("resolved_accessible_name", d.get("default_accessible_name", d["label"]))
+            roles.setdefault(label, set()).update([d["role"], *d.get("role_alternatives", [])])
+
+    paths = {}
+    for case in cases:
+        route = chain = None
+        for step in case["steps"]:
+            if step["op"] == "expect":
+                continue
+            previous, chain = chain, None
+            if step["op"] == "goto":
+                route = (step.get("url"), step.get("actor"))
+            if step["op"] != "click" or not route or step.get("actor") != route[1]:
+                continue
+            target = step["target"]
+            if set(target) == {"declaration"}:
+                d = declarations.get(target["declaration"])
+                if not d or d.get("template") or d.get("container") or d.get("default_container"):
+                    continue
+                name = d.get("resolved_accessible_name", d.get("default_accessible_name", d["label"]))
+                role = d["role"]
+            elif set(target) == {"role", "name"}:
+                name, role = target["name"], target["role"]
+            elif set(target) == {"text"}:
+                name, role = target["text"], "text"
+            else:
+                continue
+            if not name or VARIABLE.search(name) or role not in {"button", "link", "menuitem", "text"}:
+                continue
+            if role in {"button", "link"} and roles.get(name) == {role}:
+                chain = (route, role, name)
+            elif previous and name not in roles and not step.get("unique_destination") and not step.get("navigation_role"):
+                chain = (*previous, name)
+                paths.setdefault(chain, []).append((role, step))
+
+    for refs in paths.values():
+        guesses = {role for role, _ in refs}
+        if len(guesses) < 2 or not guesses.intersection({"button", "link"}):
+            continue
+        for role, step in refs:
+            if role != "text":  # Keep exact visible-text checks intact.
+                step["navigation_role"] = "menu_action" if "menuitem" in guesses else "either"
+
+
 def reconcile_undeclared_action_roles(cases: list[dict], declarations: dict) -> None:
     """Compare action references within one scope, giving explicit roles priority."""
+    reconcile_shared_clicks(cases, declarations)
     explicit_single_roles = set()
     local_roles = set()
     for item in declarations.values():
@@ -1161,7 +1245,7 @@ def reconcile_undeclared_action_roles(cases: list[dict], declarations: dict) -> 
                                  declared=fixed, order=step["items"])
             if not (step["op"] == "click" or (step["op"] == "expect" and step.get("check") == "visible")):
                 continue
-            if step.get("unique_destination") or step.get("navigation_role") in {"button", "link"}:
+            if step.get("unique_destination") or step.get("navigation_role") in {"button", "link", "menu_action"}:
                 continue
             selector = step.get("target") or {}
             role, name = selector.get("role"), selector.get("name")

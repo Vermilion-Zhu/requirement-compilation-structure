@@ -5,8 +5,8 @@ type Target = { role?: string; name?: string; text?: string; declaration?: strin
   bindings?: Record<string, string>; record?: true | { column: string; value: string } | { text: string } };
 type Step = { op: string; target?: Target; value?: string | number | string[]; key?: string; url?: string; actor?: string;
   check?: string; items?: Target | Target[]; width?: number; height?: number;
-  scope_source?: string; navigation_role?: "button" | "link" | "either";
-  unique_destination?: boolean;
+  scope_source?: string; navigation_role?: "button" | "link" | "either" | "menu_action";
+  unique_destination?: boolean; allowed_values?: string[];
   comparison?: "members" | "ordered" | "nondecreasing" | "nonincreasing" };
 type Declaration = { id: string; requirement_id: string; role: string; label: string; container?: string;
   default_accessible_name?: string; resolved_accessible_name?: string; role_alternatives?: string[]; template?: boolean;
@@ -296,7 +296,7 @@ function describeStep(step: Step, index: number) {
   const { op, target, check, key, items, comparison, actor, scope_source, navigation_role, url, width, height } = step;
   const expected = op === "expect" && !Array.isArray(step.value) ? step.value : undefined;
   const value = typeof expected === "string" ? expected.slice(0, 240) : expected;
-  return { number: index + 1, op, target, check, key, items, comparison, actor, scope_source, navigation_role, url, width, height, value };
+  return { number: index + 1, op, target, check, key, items, comparison, actor, scope_source, navigation_role, url, width, height, value, allowed_values: step.allowed_values };
 }
 
 async function selectControlOption(page: Page, locator: Locator, text: string, openOnCustom = true): Promise<void> {
@@ -459,11 +459,12 @@ async function executeStep(page: Page, step: Step, variables: Record<string, str
   const target = step.target!;
   const requireUniqueRecord = step.op !== "expect" || (step.check !== "hidden" && step.check !== "count");
   const navigationRole = step.navigation_role;
-  const navigationRoles = ["link", "button"];
+  const navigationRoles = navigationRole === "menu_action" ? ["link", "button", "menuitem"] : ["link", "button"];
+  const flexible = navigationRole === "either" || navigationRole === "menu_action";
   const locator = await locate(page, target, variables, declarations, undefined, requireUniqueRecord,
-    navigationRole === "either" ? navigationRoles : navigationRole ? [navigationRole] : undefined);
+    flexible ? navigationRoles : navigationRole ? [navigationRole] : undefined);
   if (navigationRole) {
-    const action = navigationRole === "either" ? locator :
+    const action = flexible ? locator :
       await locate(page, target, variables, declarations, undefined, requireUniqueRecord, navigationRoles);
     await expect(action, "Expected one navigation action in the declared area").toHaveCount(1);
   }
@@ -544,6 +545,10 @@ async function executeStep(page: Page, step: Step, variables: Record<string, str
           break;
         case "value": {
           await expect(locator).toHaveCount(1);
+          if (step.allowed_values) {
+            await expect(locator).toHaveValue(new RegExp("^(?:" + step.allowed_values.map(escapeRegExp).join("|") + ")$"));
+            break;
+          }
           const usesCellValue = await locator.evaluate(element =>
             !(element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement ||
               element instanceof HTMLSelectElement) &&

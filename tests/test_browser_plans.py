@@ -328,6 +328,38 @@ class BrowserPlans(unittest.TestCase):
         self.assertEqual(order["items"][0], {"role": "button", "name": "Alpha"})
         self.assertTrue(order["items"][1]["either_action"])
 
+    def test_role_conflicts_after_shared_opener(self):
+        def path(login, role, url="/", actor=None):
+            return {"steps": [{"op": "goto", "url": url, "actor": actor},
+                              {"op": "click", "target": {"role": "link", "name": login}},
+                              {"op": "click", "target": {"declaration": "open"}},
+                              {"op": "expect", "check": "visible", "target": {"text": "Welcome"}},
+                              {"op": "click", "target": {"role": role, "name": "Library"}},
+                              {"op": "click", "target": {"role": "link", "name": "Saved"}}]}
+
+        declarations = {"open": {"role": "button", "label": "Profile"}}
+        a, b, c = [path(name, role) for name, role in
+                   [("Join", "link"), ("Return", "button"), ("Resume", "menuitem")]]
+        b["steps"][2]["target"] = {"role": "button", "name": "Profile"}
+        b["steps"][-1]["target"] = {"text": "Saved"}
+        unrelated = [path("More", "link", "/staff"), path("Other", "link", actor="guest"),
+                     path("Admin", "button"), path("Owner", "button"), path("View", "button")]
+        unrelated[2]["steps"][4]["target"]["within"] = {"role": "region", "name": "Admin"}
+        unrelated[3]["steps"][4]["actor"] = "other"
+        unrelated[4]["steps"].insert(4, {"op": "fill", "target": {"role": "textbox"}, "value": "X"})
+        reconcile_undeclared_action_roles([a, b, c, *unrelated], declarations)
+        for case in [a, b, c]:
+            self.assertEqual(case["steps"][4]["navigation_role"], "menu_action")
+        self.assertEqual(a["steps"][-1]["navigation_role"], "either")
+        self.assertNotIn("navigation_role", b["steps"][-1])
+        for case in unrelated:
+            self.assertFalse(any("navigation_role" in step for step in case["steps"]))
+
+        for role in ("menuitem", "link", "button"):
+            fixed = [path("Join", "link"), path("Return", "button")]
+            reconcile_undeclared_action_roles(fixed, {**declarations, "x": {"role": role, "label": "Library"}})
+            self.assertFalse(any("navigation_role" in step for case in fixed for step in case["steps"]))
+
     def test_unscoped_conflict_needs_the_same_route_and_click_path(self):
         def path(role, url="/", origin="Library"):
             return {"steps": [{"op": "goto", "url": url},
@@ -2652,6 +2684,40 @@ server.listen(Number(process.env.PORT), "127.0.0.1", () => {
         with self.assertRaisesRegex(ValueError, "restores the baseline"):
             validate_plan(raw, contracts, {"cases": [{**case, "steps": case["steps"][:-1]}]})
         self.assertEqual(validate_plan(raw, contracts, plan)[0]["steps"][-1]["value"], 0)
+
+    def test_reset_alternatives_are_bound_to_the_named_action_and_field(self):
+        raw, contracts, plan = self.number_delta_plan()
+        case = plan["cases"][0]
+        clause = raw["scenarios"][0]["steps"][0]
+        case["steps"] = [case["steps"][0], case["steps"][3],
+                         {"op": "expect", "check": "value",
+                          "target": {"role": "spinbutton", "name": "Threshold"}, "value": "12"}]
+        for outcome, alternatives in [
+            ("Apply adjustment resets Threshold to empty or 12.", ["", "12"]),
+            ("Apply adjustment resets Threshold to 12 or 14.", ["12", "14"]),
+            ("Apply adjustment resets Threshold to 12 or 14 if enabled.", None),
+            ("Apply adjustment resets Threshold to 12 or 14.5.", None),
+            ("Apply adjustment resets Threshold to 9 or 14.", None),
+            ("Apply adjustment resets Other to 12 or 14.", None),
+            ("Cancel resets Threshold to empty or 12.", None),
+            ("Apply adjustment never resets Threshold to empty or 12.", None),
+        ]:
+            clause["Then"] = outcome
+            compiled, = validate_plan(raw, contracts, plan, _annotate_scope=True)
+            self.assertEqual(compiled["steps"][-1].get("allowed_values"), alternatives, outcome)
+        case["steps"][-1]["allowed_values"] = ["12", "14"]
+        with self.assertRaisesRegex(ValueError, "Unknown browser-step"):
+            validate_plan(raw, contracts, plan)
+
+    def test_unused_number_read_does_not_impose_a_single_integer_format(self):
+        raw, contracts, plan = self.number_delta_plan()
+        steps = plan["cases"][0]["steps"]
+        unused = {"op": "remember_number", "target": {"role": "status", "name": "Range"}, "key": "unused"}
+        steps.insert(1, unused)
+        compiled = validate_plan(raw, contracts, plan)[0]["steps"]
+        self.assertEqual(compiled[1], {"op": "expect", "check": "visible", "target": unused["target"]})
+        self.assertEqual(compiled[3]["op"], "remember_number")
+        self.assertEqual(compiled[-1]["check"], "number_delta")
 
     def viewport_plan(self):
         (self.input / "requirements.yaml").write_text(yaml.safe_dump({
