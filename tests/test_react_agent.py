@@ -833,6 +833,10 @@ children:
         trials = report["repair_trials"]
         self.assertEqual([attempt["outcome"] for attempt in trials], ["rolled_back"] * 3 + ["progress", "accepted"])
         candidate = trials[0]["candidate_feedback"]
+        self.assertEqual(trials[0]["also_failed"][0]["case"], guard["title"])
+        self.assertEqual(trials[0]["also_failed"][0]["message"], "Guard failed first in report")
+        self.assertEqual(trials[1]["also_failed"][0]["step"]["number"], 3)
+        self.assertNotIn("also_failed", trials[2])
         self.assertEqual(candidate["case"], "R / Target")
         self.assertEqual(candidate["plan_failure"]["page_path_at_error"], "/editor")
         self.assertEqual(candidate["plan_failure"]["route_changes"][0]["from"], "/home")
@@ -847,6 +851,7 @@ children:
         request = json.loads(model.requests[3][-1]["content"])
         result = next(obs["result"] for obs in request["observations"] if obs["tool"] == "verify")
         self.assertEqual(result["repair_trial"]["candidate_feedback"]["case"], guard["title"])
+        self.assertEqual(result["repair_trial"]["also_failed"][0]["case"], target["title"])
         self.assertIn("Full baseline evidence for another case", model.requests[1][-1]["content"])
         for request in model.requests[2:5]:
             observations = json.loads(request[-1]["content"])["observations"]

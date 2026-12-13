@@ -187,7 +187,11 @@ def verification_feedback(result: dict, *, deferred_tags=(), only_failed_tag=Non
 
     if not failures:
         return feedback
-    failure = failures[0]
+    feedback["first_failure"] = describe_failure(failures[0])
+    return feedback
+
+
+def describe_failure(failure: dict) -> dict:
     first = {"case": failure.get("title"), "file": failure.get("file")}
     ids = [rid for rid in failure.get("requirement_ids", []) if rid != "UNMAPPED"]
     if len(ids) == 1:
@@ -222,8 +226,46 @@ def verification_feedback(result: dict, *, deferred_tags=(), only_failed_tag=Non
                 match = re.search(r"^" + label + r"(?: [^:\n]+)?:[ \t]*(\S[^\n]*)", message, re.M)
                 if match:
                     first[key] = match[1][:350]
-    feedback["first_failure"] = first
-    return feedback
+    return first
+
+
+def assess_repair(trial: dict, result: dict) -> dict:
+    """Decide from the selected cases only, retaining evidence for both sides of a conflict."""
+    evidence = result.get("acceptance", {})
+    observed = {c.get("selection_tag"): c for c in evidence.get("cases", [])}
+    target = observed.get(trial["tag"], {})
+    guards = {tag: observed.get(tag, {}).get("status") for tag in trial["guards"]}
+    location = target.get("plan_failure") or {}
+    before = trial["failure"]["step"]["number"]
+    after = (location.get("step") or {}).get("number")
+    advanced = (evidence.get("kind") == "ASSERTION_FAILURE" and target.get("status") == "FAILED"
+                and type(after) is int and after > before and location.get("source") == trial["failure"]["source"])
+    event = {"before_step": before, "after_step": after, "target_status": target.get("status"),
+             "guards": guards, "result": evidence.get("kind", result.get("stage"))}
+    if all(status == "PASSED" for status in guards.values()):
+        if result.get("passed") and target.get("status") == "PASSED":
+            return dict(event, outcome="accepted")
+        if advanced:
+            return dict(event, outcome="progress")
+
+    failures = [observed[tag] for tag, status in guards.items() if status == "FAILED"]
+    if target.get("status") == "FAILED":
+        failures.insert(len(failures) if advanced else 0, target)
+    event["outcome"] = "rolled_back"
+    if evidence.get("kind") != "ASSERTION_FAILURE" or not failures:
+        event["candidate_feedback"] = verification_feedback(result).get("diagnostics")
+        return event
+    primary, *others = failures
+    detail = describe_failure(primary)
+    if primary.get("plan_failure"):
+        detail["plan_failure"] = primary["plan_failure"]
+    event["candidate_feedback"] = detail
+    if others:
+        event["also_failed"] = [
+            {"case": c.get("title"), "step": (c.get("plan_failure") or {}).get("step"),
+             "message": describe_failure(c).get("message", "")[:350]} for c in others
+        ]
+    return event
 
 
 def verification_failure_key(feedback: dict) -> str | None:

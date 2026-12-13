@@ -23,7 +23,7 @@ from infrastructure.react_agent.provenance import fingerprint as framework_finge
 from infrastructure.react_agent.requirements import compile_requirements, repair_context
 from infrastructure.react_agent.spec_oracle import ORACLE_HARNESS, ORACLE_SCRATCH_FILES, write_oracle_harness
 from infrastructure.react_agent.tools import Workspace
-from infrastructure.react_agent.verification import BrowserSuite, compact_failed_case, verification_failure_key, verification_feedback
+from infrastructure.react_agent.verification import BrowserSuite, assess_repair, compact_failed_case, verification_failure_key, verification_feedback
 from infrastructure.shared.models.text import TextModel, parse_json_object, reasoning_arguments
 from infrastructure.shared.project.initialize import initialize_project
 from infrastructure.utils.files import save_json
@@ -440,24 +440,8 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
         trial["settled"] = True
 
     def judge_trial(step, result):
-        evidence = result.get("acceptance", {})
-        observed = {case.get("selection_tag"): case for case in evidence.get("cases", [])}
-        target = observed.get(trial["tag"], {})
-        location = target.get("plan_failure") or {}
-        before = trial["failure"]["step"]["number"]
-        after = (location.get("step") or {}).get("number")
-        guard_cases = [observed.get(tag, {}) for tag in trial["guards"]]
-        guards_ok = all(case.get("status") == "PASSED" for case in guard_cases)
-        target_advanced = (evidence.get("kind") == "ASSERTION_FAILURE" and target.get("status") == "FAILED"
-                           and isinstance(after, int) and after > before
-                           and location.get("source") == trial["failure"]["source"])
-        outcome = "rolled_back"
-        if guards_ok and result.get("passed") and target.get("status") == "PASSED":
-            outcome = "accepted"
-        elif guards_ok and target_advanced:
-            outcome = "progress"
-        if schedule is not None:
-            schedule.record_trial(trial["tag"], outcome)
+        decision = assess_repair(trial, result)
+        schedule.record_trial(trial["tag"], decision["outcome"])
         current = workspace.repair_checkpoint()
         changed = {}
         for path in sorted(current.keys() | trial["checkpoint"].keys()):
@@ -469,28 +453,14 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                 for key, entry in (("before_sha256", old), ("after_sha256", new))
             }
         event = {"step": step, "case": schedule.cases[trial["tag"]]["title"], "selection_tag": trial["tag"],
-                 "outcome": outcome, "before_step": before, "after_step": after, "changed_files": changed,
-                 "target_status": target.get("status"), "guards": {tag: observed.get(tag, {}).get("status")
-                                                                  for tag in trial["guards"]},
-                 "result": evidence.get("kind", result.get("stage"))}
-        if outcome == "rolled_back":
+                 "changed_files": changed, **decision}
+        if decision["outcome"] == "rolled_back":
             restore_trial()
-            # A later target step is retainable progress when all guards pass.
-            candidates = [*guard_cases, target] if target_advanced else [target, *guard_cases]
-            failed_candidate = next((case for case in candidates if case.get("status") == "FAILED"), None)
-            candidate_result = result
-            if failed_candidate and evidence.get("kind") == "ASSERTION_FAILURE":
-                candidate_result = {**result, "acceptance": {**evidence, "cases": [failed_candidate]}}
-            probe = verification_feedback(candidate_result)
-            feedback = probe.get("first_failure") or probe.get("diagnostics")
-            if probe.get("first_failure") and failed_candidate and failed_candidate.get("plan_failure"):
-                feedback["plan_failure"] = failed_candidate["plan_failure"]
-            event["candidate_feedback"] = feedback
         else:
             trial["settled"] = True
         report.setdefault("repair_trials", []).append(event)
         record({"repair_trial": event})
-        print(f"[REPAIR] {outcome} | {event['case']}", flush=True)
+        print(f"[REPAIR] {decision['outcome']} | {event['case']}", flush=True)
         return event
 
     def remember_cases(evidence, result):
