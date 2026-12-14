@@ -51,6 +51,19 @@ class PackageReleaseTests(unittest.TestCase):
                 self.assertEqual(manifest["dirty_paths"], [" M main.py"])
                 self.assertEqual(manifest["files"], {"main.py": sha256(archive.read("main.py")).hexdigest()})
 
+    def test_worktree_packages_record_fields_vite_plugin(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        plugin = repo_root / "infrastructure/react_agent/record_fields.ts"
+        self.assertTrue(plugin.is_file())
+        with TemporaryDirectory() as temporary:
+            output = Path(temporary) / "release.zip"
+            package_directory(repo_root, output, engine="react")
+            with ZipFile(output) as archive:
+                manifest = json.loads(archive.read("agent-release.json"))
+                key = "infrastructure/react_agent/record_fields.ts"
+                self.assertIn(key, manifest["files"])
+                self.assertEqual(manifest["files"][key], sha256(archive.read(key)).hexdigest())
+
 
 if __name__ == "__main__":
     unittest.main()

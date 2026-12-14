@@ -2897,6 +2897,76 @@ server.listen(Number(process.env.PORT), "127.0.0.1", () => {
                 thread.join(timeout=5)
         self.assertTrue(result["passed"], result)
 
+    def test_validate_plan_supports_remember_count_and_count_delta(self):
+        raw, contracts, _ = self.scoped_plan(
+            '"Results"(role=region).',
+            [{"op": "expect", "check": "visible", "target": {"role": "region", "name": "Results"}}],
+        )
+        steps = [
+            {"op": "goto", "url": "/"},
+            {"op": "remember_count", "target": {"role": "listitem", "within": {"role": "region", "name": "Results"}}, "key": "before"},
+            {"op": "expect", "check": "count_delta", "target": {"role": "listitem", "within": {"role": "region", "name": "Results"}}, "key": "before", "value": 0},
+        ]
+        plan = {"cases": [{"requirement_id": "R", "source": "requirements.yaml#", "title": "Preserve count", "steps": steps}]}
+        validate_plan(raw, contracts, plan, require_coverage=False)
+
+        bad_missing_key = {"cases": [{"requirement_id": "R", "source": "requirements.yaml#", "title": "Bad", "steps": [
+            {"op": "goto", "url": "/"},
+            {"op": "expect", "check": "count_delta", "target": {"role": "listitem"}, "key": "missing", "value": 0},
+        ]}]}
+        with self.assertRaisesRegex(ValueError, "remember_count"):
+            validate_plan(raw, contracts, bad_missing_key, require_coverage=False)
+
+        bad_unused = {"cases": [{"requirement_id": "R", "source": "requirements.yaml#", "title": "Unused", "steps": [
+            {"op": "goto", "url": "/"},
+            {"op": "remember_count", "target": {"role": "listitem"}, "key": "before"},
+            {"op": "expect", "check": "visible", "target": {"role": "region", "name": "Results"}},
+        ]}]}
+        with self.assertRaisesRegex(ValueError, "count_delta"):
+            validate_plan(raw, contracts, bad_unused, require_coverage=False)
+
+    @unittest.skipUnless(os.environ.get("REACT_BROWSER_TESTS") == "1", "Enable REACT_BROWSER_TESTS for live browser checks")
+    def test_browser_remember_count_waits_for_async_records_and_verifies_zero_delta(self):
+        req = {"id": "R", "description": '"Results"(role=region). "Save"(role=button).',
+               "scenarios": [{"steps": [{"Given": "Results region.", "When": "Click Save.", "Then": "Existing records stay intact."}]}]}
+        (self.input / "requirements.yaml").write_text(yaml.safe_dump(req), encoding="utf8")
+        plan = {"cases": [{"requirement_id": "R", "source": "requirements.yaml#/scenarios/0", "title": "Async shared count",
+                           "steps": [
+                               {"op": "goto", "url": "/"},
+                               {"op": "remember_count", "target": {"role": "row", "within": {"role": "region", "name": "Results"}}, "key": "before"},
+                               {"op": "click", "target": {"role": "button", "name": "Save"}},
+                               {"op": "expect", "check": "visible", "target": {"text": "Validation error"}},
+                               {"op": "expect", "check": "count_delta", "target": {"role": "row", "within": {"role": "region", "name": "Results"}}, "key": "before", "value": 0},
+                           ]}]}
+        directory = self.root / "count-delta-suite"
+        compile_plan(self.input, directory, plan)
+        suite = BrowserSuite(directory, Path(os.environ["REACT_PLAYWRIGHT_CLI"]),
+                             channel=os.environ.get("REACT_BROWSER_CHANNEL"), max_failures=0)
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = """<section role="region" aria-label="Results"><div role="row">Wang Wu</div></section>
+                <div id="err" hidden role="alert">Validation error</div>
+                <button type="button" onclick="document.getElementById('err').hidden=false">Save</button>
+                <script>setTimeout(() => { const s=document.querySelector('[aria-label="Results"]'); const d=document.createElement('div'); d.setAttribute('role','row'); d.textContent='Async Two'; s.appendChild(d); }, 80);</script>"""
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(body.encode())
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                result = suite(f"http://127.0.0.1:{server.server_port}", self.root / "out-count-delta", 60)
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+        self.assertTrue(result["passed"], result)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -28,7 +28,7 @@ from infrastructure.react_agent.tools import Workspace
 from infrastructure.react_agent.verification import BrowserSuite, assess_repair, compact_failed_case, verification_failure_key, verification_feedback
 from infrastructure.shared.models.text import TextModel, parse_json_object, reasoning_arguments
 from infrastructure.shared.project.initialize import initialize_project
-from infrastructure.utils.files import save_json
+from infrastructure.utils.files import save_json, save_text
 from infrastructure.utils.presentation.model_io import model_display
 from infrastructure.utils.processes import capture_process, npm_command, start_process, stop_process
 
@@ -244,6 +244,24 @@ def startup_check(output: Path, timeout: float, *, acceptance=None, reuse_build=
             stop_process(process)
 
 
+def initialize_react_project(output: Path) -> list[str]:
+    created = initialize_project(output)
+    if "frontend/vite.config.ts" not in created:
+        return created
+    config = output / "frontend/vite.config.ts"
+    plugin = config.with_name("record_fields.ts")
+    plugin_source = Path(__file__).with_name(plugin.name)
+    if not plugin_source.is_file() or plugin.exists() or plugin.is_symlink():
+        return created
+    source = config.read_text(encoding="utf-8")
+    if source.count("plugins: [react()") != 1:
+        return created
+    save_text(plugin, plugin_source.read_text(encoding="utf-8"))
+    save_text(config, 'import { recordFields } from "./record_fields";\n'
+              + source.replace("plugins: [react()", "plugins: [recordFields, react()", 1))
+    return [*created, "frontend/record_fields.ts"]
+
+
 def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_budget=None,
         install=True, checker=None, acceptance=None, resume=False, model_log=False) -> dict:
     """Build in one conversation. Every failure remains an observation or explicit status."""
@@ -324,7 +342,7 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
             raise ValueError("Requirement source changed; start a new conversation for the new input")
     started = monotonic()
     deadline = started + time_budget if time_budget is not None else math.inf
-    initialize_project(output)
+    initialize_react_project(output)
     arc = output / ".arc"
     arc.mkdir(exist_ok=True)
     save_json(arc / "requirements.json", raw)
@@ -1032,7 +1050,9 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                                 "and reload persistence. Then call verify once to finalize."
                                 + (" Shared-state findings use the same cases with prior-case data retained. "
                                    "Check whether each scenario permits that starting state, and repair confirmed "
-                                   "application failures without changing the frozen tests."
+                                   "application failures without changing the frozen tests. Keep existing persisted "
+                                   "records visible when a validation or permission error is shown; never hide prior "
+                                   "collection items to satisfy a negative check."
                                    if contract_audit.get("shared_state_failures") else "")
                             ),
                         }
@@ -1108,7 +1128,9 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                                                 "Frozen checks stalled with passing baseline cases preserved. Audit "
                                                 "contract_audit (shared_state_failures, deferred_cases, uncovered_requirements, "
                                                 "hygiene_warnings) against requirement_contracts, repair without regressing "
-                                                "passing cases, and call verify once."
+                                                "passing cases, and call verify once. Keep existing persisted records visible "
+                                                "when a validation or permission error is shown; never hide prior collection "
+                                                "items to satisfy a negative check."
                                             ),
                                         }
                                         print("[AUDIT] Verification stalled; running settled contract & shared-state audit.", flush=True)

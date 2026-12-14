@@ -432,7 +432,8 @@ async function pressGridOrControl(page: Page, locator: Locator, key: string): Pr
 }
 
 async function executeStep(page: Page, step: Step, variables: Record<string, string>,
-  declarations: Record<string, Declaration>, numbers: Map<string, number>, applicationURL?: string): Promise<void> {
+  declarations: Record<string, Declaration>, numbers: Map<string, number>,
+  counts: Map<string, number>, applicationURL?: string): Promise<void> {
   if (step.op === "goto") {
     const path = interpolate(step.url!, variables);
     await page.goto(applicationURL ? new URL(path, applicationURL).href : path);
@@ -464,7 +465,8 @@ async function executeStep(page: Page, step: Step, variables: Record<string, str
     return;
   }
   const target = step.target!;
-  const requireUniqueRecord = step.op !== "expect" || (step.check !== "hidden" && step.check !== "count");
+  const requireUniqueRecord = (step.op !== "remember_count"
+    && (step.op !== "expect" || !["hidden", "count", "count_delta"].includes(step.check ?? "")));
   const navigationRole = step.navigation_role;
   const flexible = flexibleRoles(navigationRole);
   const locator = await locate(page, target, variables, declarations, undefined, requireUniqueRecord,
@@ -496,6 +498,20 @@ async function executeStep(page: Page, step: Step, variables: Record<string, str
         numbers.set(step.key!, baseline);
         return true;
       }, { message: `Expected one visible integer to remember as "${step.key}"` }).toBe(true);
+      break;
+    }
+    case "remember_count": {
+      if (target.within) {
+        await expect(await locate(page, target.within, variables, declarations)).toBeVisible();
+      }
+      await expect.poll(async () => {
+        const first = await locator.count();
+        await page.waitForTimeout(120);
+        const second = await locator.count();
+        if (first !== second) return false;
+        counts.set(step.key!, second);
+        return true;
+      }, { message: `Expected settled count to remember as "${step.key}"` }).toBe(true);
       break;
     }
     case "expect": {
@@ -532,6 +548,16 @@ async function executeStep(page: Page, step: Step, variables: Record<string, str
           break;
         case "hidden": await expect(locator).toBeHidden(); break;
         case "count": await expect(locator).toHaveCount(value as number); break;
+        case "count_delta": {
+          const baseline = counts.get(step.key!);
+          if (baseline === undefined) throw new Error(`Missing count baseline "${step.key}"`);
+          const expected = baseline + (value as number);
+          if (!Number.isSafeInteger(expected) || expected < 0) {
+            throw new Error(`Count comparison target ${expected} is invalid`);
+          }
+          await expect(locator).toHaveCount(expected);
+          break;
+        }
         case "text":
         case "contains_text": {
           const expected = value as string;
@@ -646,6 +672,7 @@ export async function execute(page: Page, plan: CasePlan, declarations: Record<s
   }));
   const annotations = test.info().annotations;
   const numbers = new Map<string, number>();
+  const counts = new Map<string, number>();
   const diagnostic = { type: "arc-plan-step", description: "" };
   annotations.push(diagnostic);
   const domWarnings = new Set<string>();
@@ -712,8 +739,8 @@ export async function execute(page: Page, plan: CasePlan, declarations: Record<s
           actorPages.set(activeActor, actorPage);
           trackRoutes(actorPage);
         }
-        await executeStep(actorPage, step, variables, declarations, numbers, applicationURL);
-        if (!["expect", "hover", "remember_number"].includes(step.op)) {
+        await executeStep(actorPage, step, variables, declarations, numbers, counts, applicationURL);
+        if (!["expect", "hover", "remember_number", "remember_count"].includes(step.op)) {
           checkedPaths.get(actorPage)?.clear();
         }
         if (step.op === "expect") await checkDom(actorPage);

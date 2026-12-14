@@ -13,8 +13,8 @@ from infrastructure.utils.files import save_json, save_text
 
 
 ACTIONS = {"click", "dblclick", "hover", "fill", "press", "select_option", "check", "uncheck", "expect", "goto",
-           "reload", "remember_number", "viewport"}
-ASSERTIONS = {"visible", "hidden", "count", "text", "contains_text", "not_contains_text", "value", "attribute",
+           "reload", "remember_number", "remember_count", "viewport"}
+ASSERTIONS = {"visible", "hidden", "count", "count_delta", "text", "contains_text", "not_contains_text", "value", "attribute",
               "accessible_name", "checked", "record_keys", "relative_order", "numeric_order", "url",
               "number_delta", "integer_at_least", "integer_at_most", "in_viewport", "focused"}
 BASELINE_OFFSET = re.compile(r"\bbaseline\s*([+\-−])\s*([0-9]{1,12})(?![\w%]|[.,][0-9])", re.IGNORECASE)
@@ -78,6 +78,7 @@ When an outcome compares a displayed integer with its prior value, use
 {"op":"expect","check":"number_delta","target":{...},"key":"before","value":10}
 to check an increase of 10. Use 0 to confirm a required restoration after the UI settles.
 For explicit baseline+N or baseline-N outcomes, include the signed comparison.
+For a rejected creation or unauthorized deletion in a collection, check hidden on the unique submitted value when one was entered, or snapshot existing items before the attempt with {"op":"remember_count","target":{...},"key":"before"} and check {"op":"expect","check":"count_delta","target":{...},"key":"before","value":0} afterward; never use not_contains_text with an unsubmitted literal name or assume count is 0.
 When the scenario resizes the viewport, use {"op":"viewport","width":390,"height":844}
 with the stated dimensions before testing the responsive behavior. Use check "in_viewport"
 for a target the user must see within the current viewport after the stated action.
@@ -782,6 +783,7 @@ class CaseCompiler:
         unique_names = {name for name, item in variables.items() if item.get("unique")}
         supplied_variables = set()
         number_baselines = set()
+        count_baselines = set()
         observed_deltas = []
         assertions = 0
         targeted_labels = [label for step in steps if (label := self.exclusion_label(step)) is not None]
@@ -898,12 +900,13 @@ class CaseCompiler:
                 if not isinstance(step.get("value"), str) or (step["op"] == "press" and not step["value"].strip()):
                     raise ValueError("This action needs a string value")
                 supplied_variables.update(VARIABLE.findall(step["value"]))
-            if operation == "remember_number":
+            if operation in {"remember_number", "remember_count"}:
                 key = step.get("key")
+                used_baselines = number_baselines if operation == "remember_number" else count_baselines
                 if (set(step) != {"op", "target", "key"} or not isinstance(key, str)
-                        or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) or key in number_baselines):
-                    raise ValueError(f"{scenario_id}, step {index}: remember_number needs a new identifier key and a target")
-                number_baselines.add(key)
+                        or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) or key in used_baselines):
+                    raise ValueError(f"{scenario_id}, step {index}: {operation} needs a new identifier key and a target")
+                used_baselines.add(key)
             if step["op"] == "expect":
                 assertions += 1
                 check = step.get("check")
@@ -927,6 +930,12 @@ class CaseCompiler:
                     if type(value) is not int or not -(2**53 - 1) <= value <= 2**53 - 1:
                         raise ValueError(f"{scenario_id}, step {index}: number_delta needs a safe integer offset")
                     observed_deltas.append((key, value))
+                if check == "count_delta":
+                    key = step.get("key")
+                    if not isinstance(key, str) or key not in count_baselines:
+                        raise ValueError(f"{scenario_id}, step {index}: count_delta needs a prior remember_count key")
+                    if type(value) is not int or not -(2**53 - 1) <= value <= 2**53 - 1:
+                        raise ValueError(f"{scenario_id}, step {index}: count_delta needs a safe integer offset")
                 if check == "url":
                     if not isinstance(value, str) or not value.startswith("/") or value.startswith("//") or "\\" in value:
                         raise ValueError("URL assertions need a same-origin path value")
@@ -979,7 +988,7 @@ class CaseCompiler:
                 elif check == "checked":
                     if role not in CHECKABLE_ROLES or type(value) is not bool or "key" in step:
                         raise ValueError("Checked assertions need a checkable role and a boolean value")
-                elif check not in {"visible", "hidden", "count", "number_delta", "in_viewport", "focused"} and not isinstance(value, str):
+                elif check not in {"visible", "hidden", "count", "count_delta", "number_delta", "in_viewport", "focused"} and not isinstance(value, str):
                     raise ValueError("This assertion needs a string value")
                 if check == "contains_text" and (exact := selector.get("text")):
                     if not VARIABLE.search(exact) and not VARIABLE.search(value):
@@ -1045,6 +1054,11 @@ class CaseCompiler:
                 if s["op"] == "remember_number" and s["key"] not in consumed:
                     s.update(op="expect", check="visible")
                     del s["key"]
+        if count_baselines:
+            consumed_counts = {s["key"] for s in steps if s.get("check") == "count_delta" and s["op"] == "expect"}
+            for s in steps:
+                if s["op"] == "remember_count" and s["key"] not in consumed_counts:
+                    raise ValueError(f"{scenario_id}: remember_count key {s['key']!r} requires a count_delta check")
         case["ui_checks"] = sorted(used)
         return case
 

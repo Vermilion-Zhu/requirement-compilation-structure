@@ -1603,6 +1603,98 @@ await runOracleProbe(async ({ baseURL, api, withBrowser, check }) => {
             self.assertEqual(report["passed"], 2, report)
             self.assertEqual(report["failed"], 0, report)
 
+    def test_initialize_react_project_injects_plugin_idempotently_and_degrades_cleanly(self):
+        from infrastructure.react_agent.runner import initialize_react_project
+        from infrastructure.react_agent.tools import Workspace
+
+        fresh = self.root / "fresh-app"
+        created = initialize_react_project(fresh)
+        self.assertIn("frontend/vite.config.ts", created)
+        self.assertIn("frontend/record_fields.ts", created)
+        vite_cfg = (fresh / "frontend/vite.config.ts").read_text(encoding="utf-8")
+        self.assertEqual(vite_cfg.count("recordFields"), 2)
+        custom = "// custom\n" + vite_cfg
+        (fresh / "frontend/vite.config.ts").write_text(custom, encoding="utf-8")
+        self.assertEqual(initialize_react_project(fresh), [])
+        self.assertEqual((fresh / "frontend/vite.config.ts").read_text(encoding="utf-8"), custom)
+
+        (fresh / "frontend/dist").mkdir(parents=True)
+        (fresh / "frontend/dist/index.html").write_text("<html></html>", encoding="utf-8")
+        (fresh / "backend/dist").mkdir(parents=True)
+        (fresh / "backend/dist/server.js").write_text("console.log('ok');", encoding="utf-8")
+        snap1 = Workspace(fresh, self.input).build_snapshot()
+        self.assertIsNotNone(snap1)
+        (fresh / "frontend/record_fields.ts").write_text(
+            (fresh / "frontend/record_fields.ts").read_text(encoding="utf-8") + "\n// bump\n", encoding="utf-8")
+        snap2 = Workspace(fresh, self.input).build_snapshot()
+        self.assertIsNotNone(snap2)
+        self.assertNotEqual(snap1[0], snap2[0])
+
+        fallback = self.root / "missing-plugin-app"
+        with patch("infrastructure.react_agent.runner.Path.is_file", return_value=False):
+            # Restore templates check while hiding only record_fields.ts lookup
+            pass
+        original_is_file = Path.is_file
+        def hide_plugin(path_self):
+            if path_self.name == "record_fields.ts" and "react_agent" in str(path_self):
+                return False
+            return original_is_file(path_self)
+        with patch.object(Path, "is_file", hide_plugin):
+            degraded = initialize_react_project(fallback)
+        self.assertIn("frontend/vite.config.ts", degraded)
+        self.assertFalse((fallback / "frontend/record_fields.ts").exists())
+
+    def test_record_fields_ts_protects_currency_units_routes_and_roles(self):
+        node_modules = Path("E:/D-download/se/team-requirement-compiler-react/output/repair-yield-20261202/node_modules")
+        ts_path = node_modules / "typescript"
+        if not ts_path.is_dir():
+            self.skipTest("Local TypeScript runtime not present")
+        plugin_src = (Path(__file__).resolve().parents[1] / "infrastructure/react_agent/record_fields.ts").as_posix()
+        probe = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const ts = require(%s);
+const raw = fs.readFileSync(%s, "utf8");
+const js = ts.transpileModule(raw, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } }).outputText;
+const mod = { exports: {} };
+const fn = new Function("require", "module", "exports", js);
+fn((id) => (id === "typescript" ? ts : {}), mod, mod.exports);
+const { renderFields, recordFields } = mod.exports;
+
+assert.ok(renderFields(`<p>{o.flight} · {o.date}</p>`)?.includes("<span>{o.flight}</span> · <span>{o.date}</span>"));
+assert.ok(renderFields(`<div>{i.type} · {i.taxpayerId}</div>`)?.includes("<span>{i.type}</span> · <span>{i.taxpayerId}</span>"));
+const mixed = renderFields(`<header><strong>{o.number}</strong> — {o.status}</header>`);
+assert.ok(mixed?.includes("<strong>{o.number}</strong> — <span>{o.status}</span>"));
+
+assert.equal(renderFields(`<p>Total ¥ {o.total} · {o.status}</p>`), `<p>Total ¥ {o.total} · <span>{o.status}</span></p>`);
+assert.equal(renderFields(`<p>$ {o.total} · {o.status}</p>`), `<p>$ {o.total} · <span>{o.status}</span></p>`);
+assert.equal(renderFields(`<p>CNY {o.total} · {o.status}</p>`), `<p>CNY {o.total} · <span>{o.status}</span></p>`);
+assert.equal(renderFields(`<p>{o.name} · {o.weight} kg</p>`), `<p><span>{o.name}</span> · {o.weight} kg</p>`);
+assert.equal(renderFields(`<p>{r.departure} – {r.arrival} · {r.status}</p>`), `<p>{r.departure} – {r.arrival} · <span>{r.status}</span></p>`);
+
+for (const sample of [
+  `<p>{o.weight} kg · {o.status}</p>`,
+  `<p>{o.price} CNY · {o.status}</p>`,
+  `<p>{o.count} votes · {o.status}</p>`,
+  `<p>{order.fromStation} → {order.toStation} on {order.departureDate}</p>`,
+  `<td><span>{o.trainNumber}</span> {o.fromStation} → {o.toStation} {o.departureDate}</td>`,
+  `<div role="option">{r.city} · {r.code}</div>`,
+  `<div role="button">{r.city} · {r.code}</div>`,
+  `<h3>{r.title} · {r.date}</h3>`,
+  `<th>{r.title} · {r.date}</th>`,
+]) {
+  const out = renderFields(sample);
+  assert.equal(out, undefined, "Unexpected rewrite for: " + sample + " => " + out);
+}
+
+const ctripOrder = renderFields(`<p>{o.flight} · {o.date} · {o.origin} → {o.destination} · Total ¥{o.total}</p>`);
+assert.ok(ctripOrder?.includes("<span>{o.flight}</span> · <span>{o.date}</span> · <span>{o.origin}</span> → <span>{o.destination}</span> · Total ¥{o.total}"));
+assert.ok(recordFields.transform("<p>{a.x} · {a.y}</p>", "C:\\app\\frontend\\src\\App.tsx?t=123").code.includes("<span>{a.x}</span>"));
+console.log("RECORD_FIELDS_AST_OK");
+""" % (json.dumps(ts_path.as_posix()), json.dumps(plugin_src))
+        res = subprocess.run(["node", "-e", probe], capture_output=True, text=True, check=True)
+        self.assertIn("RECORD_FIELDS_AST_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
