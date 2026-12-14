@@ -1,6 +1,49 @@
 """Schedule frozen cases with a cumulative repair budget per case."""
 
+import json
+
 UI_LABEL_FIELDS = ("label", "resolved_accessible_name", "default_accessible_name")
+
+
+def shared_progress(previous, current):
+    """Group later failures by the operation reached, ignoring case-specific step numbers."""
+    groups = {}
+    for tag, case in current.items():
+        if tag not in previous:
+            continue
+        before = previous[tag].get("plan_failure") or {}
+        after = case.get("plan_failure") or {}
+        old = (before.get("step") or {}).get("number")
+        step = after.get("step") or {}
+        new = step.get("number")
+        if not (type(old) is int and type(new) is int and 0 < old < new
+                and after.get("source") and before.get("source") == after["source"]
+                and step.get("target") and step.get("op")):
+            continue
+        key = json.dumps([after.get("page_path_before_step"), step["op"], step.get("check"),
+                          step["target"], step.get("value")], sort_keys=True)
+        groups.setdefault(key, []).append(tag)
+    eligible = (tags for tags in groups.values()
+                if len({current[tag]["plan_failure"]["source"] for tag in tags}) >= 2)
+    return max(eligible, key=len, default=[])
+
+
+def followup_rejection(previous, current, targets, failed_tags):
+    """A deeper replay must clear a target without losing evidence for another failure."""
+    order, old = previous
+    replay_order, new = current
+    if order != replay_order:
+        return "Shared replay inventory or order changed"
+    if not set(targets).difference(failed_tags):
+        return "Shared follow-up did not recover a target"
+    for tag in old.keys() & set(failed_tags):
+        before = old[tag]["plan_failure"]
+        after = new.get(tag, {}).get("plan_failure") or {}
+        start = (before.get("step") or {}).get("number")
+        end = (after.get("step") or {}).get("number")
+        if type(start) is int and (type(end) is not int or end < start or before.get("source") != after.get("source")):
+            return "A shared failure moved earlier or lost comparable evidence"
+    return None
 
 
 class AcceptanceSchedule:

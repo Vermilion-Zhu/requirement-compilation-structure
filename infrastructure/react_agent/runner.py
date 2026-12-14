@@ -17,7 +17,9 @@ from urllib.request import ProxyHandler, build_opener
 from uuid import uuid4
 from hashlib import sha256
 
-from infrastructure.react_agent.acceptance_schedule import AcceptanceSchedule, UI_LABEL_FIELDS
+from infrastructure.react_agent.acceptance_schedule import (
+    AcceptanceSchedule, UI_LABEL_FIELDS, followup_rejection, shared_progress,
+)
 from infrastructure.react_agent.prompt import INSTRUCTIONS
 from infrastructure.react_agent.provenance import fingerprint as framework_fingerprint
 from infrastructure.react_agent.requirements import compile_requirements, repair_context
@@ -276,6 +278,8 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
     contract_audit_done = False
     contract_audit_active = False
     contract_audit_started_step = 0
+    shared_history = []
+    followup_tags = []
     trial = None
     schedule = None
     if checker is None and isinstance(acceptance, BrowserSuite) and acceptance.selectable_cases:
@@ -480,7 +484,7 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
         nonlocal diagnostic_source, diagnostic_rounds
         yield from ((action, False) for action in actions)
         if contract_audit_active:
-            if step >= min(contract_audit_started_step + 3, hard_step_limit):
+            if audit_due(step):
                 yield {"tool": "verify", "summary": "Controller check at the contract audit budget"}, True
             return
         if (report["status"] != "RUNNING" or not observations
@@ -510,13 +514,16 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                   flush=True)
             yield {"tool": "verify", "summary": "Controller recheck after diagnostics"}, True
 
+    def audit_due(step):
+        return step >= min(contract_audit_started_step + (2 if followup_tags else 3), hard_step_limit)
+
     def replay_shared_state(step, evidence, build, audit_ready):
         """Probe whether passing frozen cases still pass when one fresh database outlives each case."""
         checks = report.get("shared_state_checks", [])
-        if len(checks) >= 2 or (not checks and not audit_ready):
+        if len(checks) >= (3 if followup_tags else 2) or (not checks and not audit_ready):
             return []
         source = workspace.implementation_fingerprint()
-        if checks and (not checks[0]["located_failures"] or not source or checks[0]["source"] == source):
+        if checks and (not checks[-1]["located_failures"] or not source or any(c["source"] == source for c in checks)):
             return []
         cases = evidence.get("cases", [])
         passed_tags = list(dict.fromkeys(
@@ -564,6 +571,8 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                  "complete": complete, "failed_tags": sorted(replay_failures),
                  "selected_passing": len(passed_tags), "build_reused": reuse_build, "seconds": monotonic() - tick,
                  "report_path": path.relative_to(output).as_posix()}
+        shared_history.append(([case["selection_tag"] for case in replayed],
+                               {case["selection_tag"]: case for case in failures}))
         report.setdefault("shared_state_checks", []).append(entry)
         record({"shared_state_check": entry})
         print(f"[VERIFY] Shared state | {status} | {len(failures)} previously passing cases failed", flush=True)
@@ -575,6 +584,18 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
             if rid in uncovered_requirements and item["status"] == "PASSED":
                 item = {**item, "status": "UNVERIFIED"}
             report["requirements"][rid] = item
+
+    def audit_snapshot(result, status, verified, summary, stall=None):
+        try:
+            checkpoint = workspace.repair_checkpoint()
+        except (OSError, ValueError):
+            return None
+        passing = {c["selection_tag"] for c in result["acceptance"].get("cases", [])
+                   if c.get("status") == "PASSED" and c.get("selection_tag")}
+        return {"checkpoint": checkpoint, "passing_tags": passing, "status": status,
+                "behavior_verified": verified, "summary": summary,
+                "requirements": copy.deepcopy(report["requirements"]), "checks": result,
+                "verification_stall": stall}
 
     def restore_audit_snapshot(outcome, *, preserve_status=False):
         if workspace.repair_checkpoint() != verified_full_snapshot["checkpoint"]:
@@ -590,10 +611,10 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
         report["contract_audit_outcome"] = outcome
 
     def check_audit_candidate(step, remaining, summary):
-        nonlocal contract_audit_active
-        contract_audit_active = False
+        nonlocal contract_audit_active, verified_full_snapshot, contract_audit_started_step, followup_tags
         if workspace.repair_checkpoint() == verified_full_snapshot["checkpoint"]:
             restore_audit_snapshot({"outcome": "unchanged"})
+            contract_audit_active = False
             record({"contract_audit_outcome": report["contract_audit_outcome"]})
             return report["checks"]
         candidate = startup_check(output, remaining, acceptance=acceptance, exhaustive=True)
@@ -620,13 +641,17 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                 shared_ok = False
                 cand_kind = "TEST_SUITE_CHANGED"
                 reason = "Frozen acceptance files changed during shared check"
-            elif len(shared_checks) != 2 or not all(check["complete"] for check in shared_checks):
+            elif len(shared_checks) != (3 if followup_tags else 2) or not all(check["complete"] for check in shared_checks):
                 shared_ok = False
                 reason = "Shared-state comparison incomplete"
-            elif ((verified_full_snapshot["passing_tags"] - set(shared_checks[0]["failed_tags"]))
-                  & set(shared_checks[1]["failed_tags"])):
+            elif ((verified_full_snapshot["passing_tags"] - set(shared_checks[-2]["failed_tags"]))
+                  & set(shared_checks[-1]["failed_tags"])):
                 shared_ok = False
                 reason = "New shared-state failures"
+            elif followup_tags:
+                rejection = followup_rejection(*shared_history[-2:], followup_tags, shared_checks[-1]["failed_tags"])
+                if rejection:
+                    shared_ok, reason = False, rejection
         ok = healthy and settled and complete_inventory and monotonic_ok and shared_ok
         outcome = {"outcome": "committed" if ok else "rolled_back", "reason": reason,
                    "passing_tags": sorted(passing)}
@@ -654,6 +679,25 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
             outcome["candidate_checks"] = candidate
             restore_audit_snapshot(outcome, preserve_status=infra_err)
         record({"contract_audit_outcome": report["contract_audit_outcome"]})
+        # A shared setup fix may expose a second common failure. Preserve the
+        # accepted candidate as the rollback point for one bounded follow-up.
+        if (ok and len(shared_history) == 2 and not followup_tags
+                and shared_history[0][0] == shared_history[1][0]
+                and step + 2 <= step_limit
+                and deadline - monotonic() >= 240 + shared_checks[-1]["seconds"] + cand_ev["stats"]["duration"] / 1000):
+            group = shared_progress(shared_history[0][1], shared_history[1][1])
+            if group:
+                saved = audit_snapshot(candidate, status, verified, summary, report.get("verification_stall"))
+                if saved is not None:
+                    verified_full_snapshot = saved
+                    followup_tags = group
+                    contract_audit_started_step = step
+                    finding = {"advanced_cases": len(group), "shared_state_failures": [
+                        compact_failed_case(shared_history[1][1][tag]) for tag in group[:2]]}
+                    report.update(status="RUNNING", behavior_verified=False, shared_followup=finding)
+                    record({"step": step, "shared_followup": finding})
+                    return {**candidate, "contract_audit": finding}
+        contract_audit_active = False
         return report["checks"]
 
     def scheduled_check(step, reuse, failed_case=None):
@@ -773,10 +817,17 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                 else:
                     with model_display(f"Implementation step {step}", detailed=model_log):
                         reply, usage = model.generate(request_messages, remaining)
+            except (APIConnectionError, TimeoutError) as error:
+                if not (contract_audit_active and followup_tags):
+                    raise
+                restore_audit_snapshot({"outcome": "rolled_back", "reason": type(error).__name__})
+                contract_audit_active = False
+                record({"contract_audit_outcome": report["contract_audit_outcome"]})
+                break
             except ValueError as error:
                 messages.append({"role": "user", "content": json.dumps({"format_error": str(error)})})
                 record({"step": step, "format_error": str(error)})
-                if contract_audit_active and step >= min(contract_audit_started_step + 3, hard_step_limit):
+                if contract_audit_active and audit_due(step):
                     reply, usage = {"progress": "Controller checking at the contract audit budget",
                                     "actions": [{"tool": "verify"}]}, {}
                 elif not repair or repair["round"] < repair["limit"]:
@@ -871,21 +922,8 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                                     current_build = workspace.build_snapshot()
                                     if current_build and current_build[1] is not None:
                                         build_snapshot = current_build
-                                    passing_tags = {c["selection_tag"] for c in evidence.get("cases", [])
-                                                    if c.get("status") == "PASSED" and c.get("selection_tag")}
-                                    try:
-                                        verified_full_snapshot = {
-                                            "checkpoint": workspace.repair_checkpoint(),
-                                            "passing_tags": passing_tags,
-                                            "status": status,
-                                            "behavior_verified": verified,
-                                            "summary": action.get("summary", ""),
-                                            "requirements": copy.deepcopy(report["requirements"]),
-                                            "checks": result,
-                                            "verification_stall": None,
-                                        }
-                                    except (OSError, ValueError):
-                                        verified_full_snapshot = None
+                                    verified_full_snapshot = audit_snapshot(
+                                        result, status, verified, action.get("summary", ""))
                                     audit = build_contract_audit(output, contracts, manifest, evidence)
                                     audit_budget_ok = (
                                         (step + 2 <= hard_step_limit)
@@ -982,6 +1020,11 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                             "status": "CONTRACT_AUDIT_REQUIRED",
                             "contract_audit": contract_audit,
                             "instruction": (
+                                "Multiple shared cases now reach the same later failure. Check prior records, "
+                                "identity and required transitions against the source. Preserve valid restrictions "
+                                "and existing records. Repair only a confirmed application defect, then verify. "
+                                "If the test assumes empty state, finish without edits."
+                                if contract_audit.get("advanced_cases") else
                                 "Frozen self-tests passed. Before finishing, audit your implementation against "
                                 "requirement_contracts: complete any uncovered_requirements, verify "
                                 "unchecked_ui_declarations (role, accessible name, and container ownership), "
@@ -1010,21 +1053,8 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                             and (not math.isfinite(deadline) or (deadline - monotonic()) >= 240)
                         )
                         if not contract_audit_done and audit_budget_ok:
-                            passing_tags = {c["selection_tag"] for c in evidence.get("cases", [])
-                                            if c.get("status") == "PASSED" and c.get("selection_tag")}
-                            try:
-                                verified_full_snapshot = {
-                                    "checkpoint": workspace.repair_checkpoint(),
-                                    "passing_tags": passing_tags,
-                                    "status": "VERIFICATION_STALLED",
-                                    "behavior_verified": False,
-                                    "summary": observation.get("summary", ""),
-                                    "requirements": copy.deepcopy(report["requirements"]),
-                                    "checks": result,
-                                    "verification_stall": stall_payload,
-                                }
-                            except (OSError, ValueError):
-                                verified_full_snapshot = None
+                            verified_full_snapshot = audit_snapshot(
+                                result, "VERIFICATION_STALLED", False, observation.get("summary", ""), stall_payload)
                             if verified_full_snapshot is not None:
                                 shared_failures = replay_shared_state(
                                     step, evidence, workspace.build_snapshot(), True)

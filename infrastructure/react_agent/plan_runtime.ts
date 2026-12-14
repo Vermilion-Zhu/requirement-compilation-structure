@@ -724,7 +724,13 @@ export async function execute(page: Page, plan: CasePlan, declarations: Record<s
           });
         }
       } catch (error) {
+        // Preserve the actual rejection alongside the expected outcome. Never
+        // let a closing page or a navigation replace the original failure.
+        const alerts = actorPage && step.op === "expect"
+          ? await actorPage.getByRole("alert").filter({ visible: true }).allInnerTexts().catch(() => [])
+          : [];
         diagnostic.description = JSON.stringify({ ...location,
+          visible_alerts: alerts.length ? alerts.slice(0, 2).map(text => text.trim().slice(0, 180)) : undefined,
           page_path_at_error: actorPage ? pagePath(actorPage) : undefined,
           route_changes: actorPage ? routes.get(actorPage) : undefined,
         });

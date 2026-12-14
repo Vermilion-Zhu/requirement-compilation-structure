@@ -1331,6 +1331,75 @@ description: 'Show "Saved"(role=status) with "Undo"(role=button).'
                 self.assertEqual(report["status"], "ACCEPTANCE_PASSED")
                 self.assertTrue(report["behavior_verified"])
 
+    def test_shared_progress_checkpoint_and_bounded_followup(self):
+        (self.input / "requirements.yaml").write_text("id: R\ndescription: Save items\n", encoding="utf8")
+        directory = self.root / "acceptance"
+        cases = compile_plan(self.input, directory, {"cases": [
+            {"requirement_id": "R", "source": "requirements.yaml#/description", "title": name,
+             "steps": [{"op": "goto", "url": "/"}, {"op": "expect", "check": "visible", "target": {"text": name}}]}
+            for name in ("First", "Second", "Guard")
+        ]})["cases"]
+        cli = self.root / "node_modules/@playwright/test/cli.js"
+        cli.parent.mkdir(parents=True)
+        cli.write_text("// stub", encoding="utf8")
+        suite = BrowserSuite(directory, cli)
+
+        def result(*numbers):
+            rows = []
+            for index, (case, number) in enumerate(zip(cases, numbers)):
+                row = {**case, "status": "PASSED"}
+                if number:
+                    row.update(status="FAILED", plan_failure={"source": f"requirements.yaml#/scenarios/{index}",
+                               "step": {"number": number, "op": "expect", "target": {"text": f"Saved {number}"}}})
+                rows.append(row)
+            return {"passed": not any(numbers), "build": True, "health": True, "page": True,
+                    "acceptance": {"stats": {"duration": 100}, "cases": rows,
+                                   "kind": "ASSERTION_FAILURE" if any(numbers) else "ACCEPTANCE_PASSED",
+                                   "requirements": {"R": {"status": "PASSED"}}}}
+
+        def change(value):
+            return {"actions": [{"tool": "write", "path": "frontend/src/revision.ts", "content": value},
+                                {"tool": "verify"}]}
+
+        green = result(0, 0, 0)
+        later = result(4, 4, 0)
+        for name, second, third, kept in [
+            ("no_shift", result(2, 2, 0), None, "first"),
+            ("single", result(4, 0, 0), None, "first"),
+            ("recovered", later, green, "next"),
+            ("partial", later, result(0, 4, 0), "next"),
+            ("earlier", later, result(0, 2, 0), "first"),
+            ("stuck", later, later, "first"),
+            ("regressed", later, result(0, 0, 3), "first"),
+            ("incomplete", later, result(0, 0), "first"),
+        ]:
+            with self.subTest(name=name):
+                self.output = self.root / name
+                replies = [{"actions": [{"tool": "verify"}]}, change("first"), change("next")]
+                checks = [green, result(2, 2, 0), green, second, green, third]
+                with patch("infrastructure.react_agent.runner.startup_check", side_effect=copy.deepcopy(checks)) as check:
+                    model, report = self.run_agent(replies, acceptance=suite, max_steps=6)
+                self.assertEqual((self.output / "frontend/src/revision.ts").read_text(), kept)
+                self.assertEqual(check.call_count, 6 if third else 4)
+                self.assertEqual(len(model.requests), 3 if third else 2)
+                self.assertTrue(report["behavior_verified"])
+                if third:
+                    self.assertEqual(report["shared_followup"]["advanced_cases"], 2)
+
+        for limit in (3, 6):
+            self.output = self.root / f"limit-{limit}"
+            pending = change("unverified")
+            pending["actions"].pop()
+            replies = [{"actions": [{"tool": "verify"}]}, change("first"), pending, TimeoutError()]
+            with patch("infrastructure.react_agent.runner.startup_check",
+                       side_effect=copy.deepcopy([green, result(2, 2, 0), green, later])):
+                model, report = self.run_agent(replies, acceptance=suite, max_steps=limit)
+            self.assertEqual(len(model.requests), 2 if limit == 3 else 4)
+            self.assertTrue(report["behavior_verified"])
+            self.assertEqual((self.output / "frontend/src/revision.ts").read_text(), "first")
+            if limit == 6:
+                self.assertEqual(report["contract_audit_outcome"]["reason"], "TimeoutError")
+
     def test_contract_completeness_gate_audits_gaps_and_restores_verified_snapshot_on_regression(self):
         (self.input / "requirements.yaml").write_text(
             'id: ROOT\nchildren:\n- id: R1\n  description: \'Show "Header"(role=region) and "Export"(role=button).\'\n'
