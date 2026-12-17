@@ -1,5 +1,7 @@
 # 需求编译智能体：分析记录与改进路线图
 
+> **历史说明（2026-12-17）**：本路线图记录原十三阶段引擎（`staged`，基线 `39eae6b`）的分析与计划。当前 `experiment/react-lite` 分支的活跃引擎为 **Lite 15d (`0.1.0a15.post3`)**，最新架构、八项正式成绩与交接说明请见 [README.md](README.md)、[CHANGELOG.md](CHANGELOG.md) 和 [REACT_HANDOFF.md](REACT_HANDOFF.md)。
+
 > 共享入口文档。`docs/` 下的详细变更记录不对仓库可见（被 `.gitignore` 排除），
 > 本文件是组内唯一需要同步的规划与结论汇总。
 > 每次提交运行后：更新 §1 指标、在 §10 追加一条运行记录、勾选 §6 的验收项。
