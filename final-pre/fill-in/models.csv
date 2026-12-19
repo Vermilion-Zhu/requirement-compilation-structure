@@ -1,0 +1,4 @@
+﻿model_id,family,checkpoint,revision,quantization,context_length,serving_framework,hardware,software,temperature,top_p,max_output_tokens,reasoning,other_decoding,evidence
+M1,,,,,,,,,,,,,,
+M2,,,,,,,,,,,,,,
+M3,,,,,,,,,,,,,,

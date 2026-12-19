@@ -1,0 +1,8 @@
+﻿candidate_type,definition,sample_n,openhands_n,arc_n,ours_n,representative_task,evidence
+Requirement missed or misread,,,,,,,
+Wrong decomposition or plan,,,,,,,
+"Build, dependency, or environment error",,,,,,,
+Logic bug in implementation,,,,,,,
+Frontend-backend or API mismatch,,,,,,,
+UI or interaction mismatch,,,,,,,
+Budget exhausted or timeout,,,,,,,

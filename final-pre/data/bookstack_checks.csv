@@ -1,0 +1,85 @@
+﻿step,batch,stage,title,status,regression,application_sha256
+16,B1,BATCH,"REQ-1.1 / Anonymous homepage shows Login, Shelves and Books entry links",PASSED,False,79088ff3559ea5bc28fa1d619a466a9eaebd9e36436bf80735d4c8bc8dcb0f5b
+16,B1,BATCH,REQ-2.1 / Login navigation opens the login form,PASSED,False,79088ff3559ea5bc28fa1d619a466a9eaebd9e36436bf80735d4c8bc8dcb0f5b
+17,B2,BATCH,REQ-2.2 / Authenticate the verified account with Remember Me,PASSED,False,79088ff3559ea5bc28fa1d619a466a9eaebd9e36436bf80735d4c8bc8dcb0f5b
+17,B2,BATCH,REQ-3.1 / Authenticated homepage shows named personal dashboard regions,PASSED,False,79088ff3559ea5bc28fa1d619a466a9eaebd9e36436bf80735d4c8bc8dcb0f5b
+20,B3,BATCH,"REQ-1.1 / Anonymous homepage shows Login, Shelves and Books entry links",PASSED,True,8750112d470824152b00299d2a3273b3bd9c8e8039ec33e870e04fc18c0a751e
+20,B3,BATCH,REQ-1.2 / Return from shelves to the anonymous homepage,PASSED,False,8750112d470824152b00299d2a3273b3bd9c8e8039ec33e870e04fc18c0a751e
+20,B3,BATCH,REQ-4.1 / Created shelf appears uniquely in Shelf list,PASSED,False,8750112d470824152b00299d2a3273b3bd9c8e8039ec33e870e04fc18c0a751e
+20,B3,BATCH,REQ-4.2 / Open a created shelf from the global Shelf list,PASSED,False,8750112d470824152b00299d2a3273b3bd9c8e8039ec33e870e04fc18c0a751e
+20,B3,BATCH,REQ-4.3 / Save a new shelf and verify persisted metadata after reload,PASSED,False,8750112d470824152b00299d2a3273b3bd9c8e8039ec33e870e04fc18c0a751e
+20,B3,BATCH,REQ-4.3 / Cancel new shelf creation without creating a shelf,PASSED,False,8750112d470824152b00299d2a3273b3bd9c8e8039ec33e870e04fc18c0a751e
+20,B3,BATCH,REQ-4.5 / Save shelf metadata changes and verify persistence,PASSED,False,8750112d470824152b00299d2a3273b3bd9c8e8039ec33e870e04fc18c0a751e
+20,B3,BATCH,REQ-4.5 / Cancel shelf metadata changes and retain original details,PASSED,False,8750112d470824152b00299d2a3273b3bd9c8e8039ec33e870e04fc18c0a751e
+20,B3,BATCH,REQ-4.4 / Confirm shelf deletion removes it from Shelf list,PASSED,False,8750112d470824152b00299d2a3273b3bd9c8e8039ec33e870e04fc18c0a751e
+20,B3,BATCH,REQ-4.4 / Cancel shelf deletion keeps original shelf details,PASSED,False,8750112d470824152b00299d2a3273b3bd9c8e8039ec33e870e04fc18c0a751e
+22,B4,BATCH,"REQ-1.1 / Anonymous homepage shows Login, Shelves and Books entry links",PASSED,True,a1e275cd266fdab4e75e4dfb858ee337102fa7a8b29a7725c7b8300f428297a8
+22,B4,BATCH,REQ-4.2 / Open a created shelf from the global Shelf list,PASSED,True,a1e275cd266fdab4e75e4dfb858ee337102fa7a8b29a7725c7b8300f428297a8
+22,B4,BATCH,REQ-5.1 / Created book appears exactly once in Book list,PASSED,False,a1e275cd266fdab4e75e4dfb858ee337102fa7a8b29a7725c7b8300f428297a8
+22,B4,BATCH,REQ-5.2 / Open book from global Book list shows its heading and description,PASSED,False,a1e275cd266fdab4e75e4dfb858ee337102fa7a8b29a7725c7b8300f428297a8
+22,B4,BATCH,REQ-5.2 / Open a shelf-created book from its containing shelf,PASSED,False,a1e275cd266fdab4e75e4dfb858ee337102fa7a8b29a7725c7b8300f428297a8
+22,B4,BATCH,REQ-5.3 / Save a new book and verify metadata after reload,PASSED,False,a1e275cd266fdab4e75e4dfb858ee337102fa7a8b29a7725c7b8300f428297a8
+22,B4,BATCH,REQ-5.3 / Cancel new book does not create it,PASSED,False,a1e275cd266fdab4e75e4dfb858ee337102fa7a8b29a7725c7b8300f428297a8
+22,B4,BATCH,REQ-5.4 / Saved book metadata changes persist after reload,PASSED,False,a1e275cd266fdab4e75e4dfb858ee337102fa7a8b29a7725c7b8300f428297a8
+22,B4,BATCH,REQ-5.4 / Cancel book metadata edit keeps original values,PASSED,False,a1e275cd266fdab4e75e4dfb858ee337102fa7a8b29a7725c7b8300f428297a8
+22,B4,BATCH,REQ-5.5 / Confirm book deletion removes it before and after reload,PASSED,False,a1e275cd266fdab4e75e4dfb858ee337102fa7a8b29a7725c7b8300f428297a8
+22,B4,BATCH,REQ-5.5 / Cancel book deletion retains original book,PASSED,False,a1e275cd266fdab4e75e4dfb858ee337102fa7a8b29a7725c7b8300f428297a8
+22,B4,BATCH,REQ-5.6 / Create a book from a shelf and follow parent back to shelf,PASSED,False,a1e275cd266fdab4e75e4dfb858ee337102fa7a8b29a7725c7b8300f428297a8
+24,B5,BATCH,REQ-2.2 / Authenticate the verified account with Remember Me,PASSED,True,74008e02c05c27ad76147863f5afeb332f31789566705c75ab78390ebf9592a7
+24,B5,BATCH,REQ-5.3 / Save a new book and verify metadata after reload,PASSED,True,74008e02c05c27ad76147863f5afeb332f31789566705c75ab78390ebf9592a7
+24,B5,BATCH,REQ-6.1 / Publish a page from a book,FAILED,False,74008e02c05c27ad76147863f5afeb332f31789566705c75ab78390ebf9592a7
+24,B5,BATCH,REQ-6.1 / Save an owned recent draft,FAILED,False,74008e02c05c27ad76147863f5afeb332f31789566705c75ab78390ebf9592a7
+24,B5,BATCH,REQ-6.2 / Confirm draft deletion,FAILED,False,74008e02c05c27ad76147863f5afeb332f31789566705c75ab78390ebf9592a7
+24,B5,BATCH,REQ-6.3 / Save and open a chapter,PASSED,False,74008e02c05c27ad76147863f5afeb332f31789566705c75ab78390ebf9592a7
+24,B5,BATCH,REQ-6.4 / Read selected page,FAILED,False,74008e02c05c27ad76147863f5afeb332f31789566705c75ab78390ebf9592a7
+24,B5,BATCH,REQ-6.4 / Reopen page editor,FAILED,False,74008e02c05c27ad76147863f5afeb332f31789566705c75ab78390ebf9592a7
+26,B5,BATCH,REQ-2.2 / Authenticate the verified account with Remember Me,PASSED,True,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+26,B5,BATCH,REQ-5.3 / Save a new book and verify metadata after reload,PASSED,True,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+26,B5,BATCH,REQ-6.1 / Publish a page from a book,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+26,B5,BATCH,REQ-6.1 / Save an owned recent draft,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+26,B5,BATCH,REQ-6.2 / Confirm draft deletion,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+26,B5,BATCH,REQ-6.3 / Save and open a chapter,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+26,B5,BATCH,REQ-6.4 / Read selected page,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+26,B5,BATCH,REQ-6.4 / Reopen page editor,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+27,B6,BATCH,REQ-4.2 / Open a created shelf from the global Shelf list,PASSED,True,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+27,B6,BATCH,REQ-7.1 / Record shelf visit,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+27,B6,BATCH,REQ-7.1 / Reopen visited shelf from My Recently Viewed,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+28,B7,BATCH,REQ-8.1 / Favorite a book,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+28,B7,BATCH,REQ-8.1 / Persist removal of a favorite,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+28,B7,BATCH,REQ-8.2 / Open favorited book from homepage,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,BATCH,REQ-9.1 / Open recently published page,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,"REQ-1.1 / Anonymous homepage shows Login, Shelves and Books entry links",PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-1.2 / Return from shelves to the anonymous homepage,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-2.1 / Login navigation opens the login form,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-2.2 / Authenticate the verified account with Remember Me,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-3.1 / Authenticated homepage shows named personal dashboard regions,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-4.1 / Created shelf appears uniquely in Shelf list,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-4.2 / Open a created shelf from the global Shelf list,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-4.3 / Save a new shelf and verify persisted metadata after reload,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-4.3 / Cancel new shelf creation without creating a shelf,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-4.5 / Save shelf metadata changes and verify persistence,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-4.5 / Cancel shelf metadata changes and retain original details,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-4.4 / Confirm shelf deletion removes it from Shelf list,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-4.4 / Cancel shelf deletion keeps original shelf details,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-5.1 / Created book appears exactly once in Book list,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-5.2 / Open book from global Book list shows its heading and description,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-5.2 / Open a shelf-created book from its containing shelf,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-5.3 / Save a new book and verify metadata after reload,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-5.3 / Cancel new book does not create it,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-5.4 / Saved book metadata changes persist after reload,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-5.4 / Cancel book metadata edit keeps original values,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-5.5 / Confirm book deletion removes it before and after reload,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-5.5 / Cancel book deletion retains original book,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-5.6 / Create a book from a shelf and follow parent back to shelf,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-6.1 / Publish a page from a book,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-6.1 / Save an owned recent draft,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-6.2 / Confirm draft deletion,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-6.3 / Save and open a chapter,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-6.4 / Read selected page,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-6.4 / Reopen page editor,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-7.1 / Record shelf visit,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-7.1 / Reopen visited shelf from My Recently Viewed,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-8.1 / Favorite a book,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-8.1 / Persist removal of a favorite,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-8.2 / Open favorited book from homepage,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd
+29,B8,FULL,REQ-9.1 / Open recently published page,PASSED,False,5a3baef7e078538b3c7f8312dd41a5fc22abb9aee2144e4e18b547d2257a24cd

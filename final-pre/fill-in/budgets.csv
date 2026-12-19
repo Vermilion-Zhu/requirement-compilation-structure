@@ -1,0 +1,10 @@
+﻿model_id,method,budget_kind,budget_value,k,task_subset,mean_tokens,mean_wall_s,resolve_pct,ci_low,ci_high,on_pareto_frontier,evidence
+M1,ARC,,,,,,,,,,,
+M1,OpenHands,,,,,,,,,,,
+M1,Ours,,,,,,,,,,,
+M2,ARC,,,,,,,,,,,
+M2,OpenHands,,,,,,,,,,,
+M2,Ours,,,,,,,,,,,
+M3,ARC,,,,,,,,,,,
+M3,OpenHands,,,,,,,,,,,
+M3,Ours,,,,,,,,,,,

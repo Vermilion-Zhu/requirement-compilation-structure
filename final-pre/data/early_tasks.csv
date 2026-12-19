@@ -1,0 +1,31 @@
+﻿id,track,name,task,score,tests_pct,features_pct,runtime_s,tokens,cost_cny
+web-20261115-233835,web,Lite Bounded 20261115 dzs,12306 railway travel,71.1,59.2,52.7,6834,43779000,5.3399
+web-20261115-233835,web,Lite Bounded 20261115 dzs,BookStack knowledge base,95.57,77.1,75.0,1577,2108000,1.2675
+web-20261115-233835,web,Lite Bounded 20261115 dzs,Ctrip travel services,91.29,78.3,69.1,14435,121058000,10.2451
+web-20261115-233835,web,Lite Bounded 20261115 dzs,Keep personal note management,124.1,100.0,100.0,1525,1267000,1.5231
+web-20261115-233835,web,Lite Bounded 20261115 dzs,PrestaShop B2C storefront,90.35,73.3,60.0,6794,17953000,3.0935
+web-20261115-233835,web,Lite Bounded 20261115 dzs,Stack Overflow developer knowledge sharing,105.86,88.1,86.5,4848,26388000,3.7433
+web-20261117-145002,web,Lite 05b Log Preview 20261116 dzs,BookStack knowledge base,85.37,68.6,70.8,1022,1330000,1.0732
+web-20261118-164601,web,Lite Workflow Groups 20261118 dzs,BookStack knowledge base,89.6,77.1,75.0,1651,3526000,2.4168
+web-20261119-143524,web,Lite History Search 20261119 dzs,BookStack knowledge base,85.74,82.9,83.3,3991,3841000,8.2405
+web-20261119-201027,web,Lite 05c Log Labels 20261119 dzs,BookStack knowledge base,105.01,82.9,83.3,2012,1637000,1.0853
+web-20261120-123809,web,Lite 07a Input Hints 20261120 dzs,BookStack knowledge base,130.1,100.0,100.0,786,1081000,1.008
+web-20261120-123847,web,Lite 07b Input Hints and Obligations 20261120 dzs,BookStack knowledge base,105.9,82.9,83.3,1143,2304000,0.9969
+lite-20261104-202210,lite,First Deployable Agent,BookStack knowledge base,11.2,16.7,12.5,4797,3503000,5.8446
+lite-20261105-000501,lite,Full-hooked and E2E Enhanced,BookStack knowledge base,19.01,25.0,25.0,10785,2655000,4.718
+lite-20261105-163047,lite,Nowicthelight,12306 railway travel,6.25,12.2,3.2,50243,56522000,69.5181
+lite-20261105-164656,lite,Nowicthelight,12306 railway travel,5.14,10.2,3.2,49503,53480000,61.9489
+lite-20261105-182956,lite,Baseline Test,BookStack knowledge base,11.3,16.7,12.5,5423,3632000,5.5895
+lite-20261105-235251,lite,Semantics Enhanced,BookStack knowledge base,89.44,91.7,87.5,5038,2786000,4.9771
+lite-20261107-151422,lite,UI Naming 20261107,Keep personal note management,88.52,90.9,83.3,3642,2324000,4.5703
+lite-20261107-195252,lite,GYP No.1,Keep personal note management,67.89,72.7,83.3,3770,2764000,4.5149
+lite-20261107-232911,lite,Full-hooked 20261107 dzs,Keep personal note management,5.63,9.1,16.7,3333,2314000,4.3733
+lite-20261109-190553,lite,IR amended 20261109 zmr,BookStack knowledge base,19.15,25.0,25.0,3597,2564000,4.5544
+lite-20261109-190553,lite,IR amended 20261109 zmr,Keep personal note management,68.45,72.7,83.3,3516,2459000,4.3325
+lite-20261111-183123,lite,Breadcrumb-fixed 20261111 zmr,BookStack knowledge base,100.14,100.0,100.0,4265,2883000,4.735
+lite-20261111-183123,lite,Breadcrumb-fixed 20261111 zmr,Keep personal note management,68.09,72.7,83.3,4799,2339000,4.449
+lite-20261111-183123,lite,Breadcrumb-fixed 20261111 zmr,Stack Overflow developer knowledge sharing,23.08,32.1,11.8,19073,13606000,18.8627
+lite-20261113-191310,lite,Entry Route and Probes 20261113 zmr,Keep personal note management,58.73,63.6,66.7,7445,2459000,4.1823
+lite-20261115-200138,lite,Light 20261115 dzs,BookStack knowledge base,125.8,100.0,100.0,596,568103,0.4836
+lite-20261117-090911,lite,Lite Log Preview 20261116 dzs,BookStack knowledge base,121.62,100.0,100.0,664,1042000,0.6778
+lite-20261117-090911,lite,Lite Log Preview 20261116 dzs,Keep personal note management,127.41,100.0,100.0,392,204182,0.3904

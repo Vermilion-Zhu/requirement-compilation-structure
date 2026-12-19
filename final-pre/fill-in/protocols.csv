@@ -1,0 +1,4 @@
+﻿method,version,commit,prompt_version,tool_access,input_hash,budget_kind,budget_value,timeout_s,step_limit,retries,stopping_rule,differences_from_common_setup,evidence
+ARC,,,,,,,,,,,,,
+OpenHands,,,,,,,,,,,,,
+Ours,,,,,,,,,,,,,

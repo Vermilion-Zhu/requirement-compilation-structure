@@ -1,0 +1,6 @@
+﻿series,task,artifact,submission_id,model,reasoning,passed,total,score,wall_s,cost_cny,input_tokens,output_tokens,transition_cache_pct,entered_requirements,total_requirements,max_repeat_failures,deferred,recovered,final_status,evidence
+plan_batch05,BookStack,plan_batch05_1216_zmr.zip,,,,,,,,,,,,,,,,,,
+plan_batch05,Keep,plan_batch05_1216_zmr.zip,,,,,,,,,,,,,,,,,,
+plan_batch05,Railway,plan_batch05_1216_zmr.zip,,,,,,,,,,,,,,,,,,
+bookstack integrated default,,,,,,,,,,,,,,,,,,,,
+bookstack integrated --plan-batches,,,,,,,,,,,,,,,,,,,,

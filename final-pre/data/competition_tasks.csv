@@ -1,0 +1,9 @@
+﻿version,task,split,passed,total,tests_pct,features_pct,task_score,tokens_m,cost_cny,runtime_s,delta_vs_15c,passed_15c,source
+15d,铁路订票 (12306),常规,130,142,91.5,89.2,114.41,23.696,5.5972,,1,129,README.md#L23
+15d,BookStack 知识库,常规,35,35,100.0,100.0,125.73,2.496,1.4188,,0,35,README.md#L24
+15d,携程旅行服务 (ctrip),常规,138,152,90.8,87.6,117.82,23.560,4.0736,,17,121,README.md#L25
+15d,个人笔记 (keep),常规,33,33,100.0,100.0,125.60,1.836,1.3511,,0,33,README.md#L26
+15d,PrestaShop 网上商城,常规,74,86,86.0,78.2,106.99,18.074,3.3515,,-5,79,README.md#L27
+15d,Stack Overflow 开发者问答,常规,62,67,92.5,92.3,112.09,17.237,3.6482,,2,60,README.md#L28
+15d,GitHub Collaboration Platform,竞赛盲测,41,100,41.0,31.9,47.36,20.385,3.8739,,-4,45,README.md#L29
+15d,Spreadsheet Workspace,竞赛盲测,55,100,55.0,33.3,61.71,54.943,6.9607,,0,55,README.md#L30

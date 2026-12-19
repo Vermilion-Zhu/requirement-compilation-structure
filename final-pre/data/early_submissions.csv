@@ -1,0 +1,30 @@
+﻿id,track,name,archive,release_version,score,passed,total,runtime_s,tokens,cost_cny,tasks_run,source
+lite-20261104-202210,lite,First Deployable Agent,compiler.zip,,0.74,2,182,4797,3503000,5.8446,1,midterm-pre/score/lite_score_detail.txt#L1
+lite-20261105-000501,lite,Full-hooked and E2E Enhanced,compiler.zip,,1.25,3,182,10785,2655000,4.718,1,midterm-pre/score/lite_score_detail.txt#L55
+lite-20261105-094912,lite,Fix E2E Reuse,,,0.0,,,,,,,output/ArcBench_lite_scores.html
+lite-20261105-103125,lite,D1 Implementation,compiler_d1.zip,,0.0,,,,,,,output/ArcBench_lite_scores.html
+lite-20261105-111322,lite,E2E Re-fixed,compiler_e2e_refix.zip,,0.0,,,,,,,output/ArcBench_lite_scores.html
+lite-20261105-163047,lite,Nowicthelight,compiler.zip,,1.68,6,182,50243,56522000,69.5181,1,midterm-pre/score/lite_score_detail.txt#L109
+lite-20261105-164656,lite,Nowicthelight,compiler.zip,,1.38,5,182,49503,53480000,61.9489,1,midterm-pre/score/lite_score_detail.txt#L149
+lite-20261105-182956,lite,Baseline Test,baseline.zip,,0.74,2,182,5423,3632000,5.5895,1,midterm-pre/score/lite_score_detail.txt#L189
+lite-20261105-235251,lite,Semantics Enhanced,semantics.zip,,7.33,19,182,46611,30717000,44.6019,1,midterm-pre/score/lite_score_detail.txt#L243
+lite-20261107-151422,lite,UI Naming 20261107,compiler-ui-naming-20261107.zip,,5.35,10,182,3642,2324000,4.5703,1,midterm-pre/score/lite_score_detail.txt#L297
+lite-20261107-184328,lite,Nowicthelight,,,0.0,,,,,,,output/ArcBench_lite_scores.html
+lite-20261107-195252,lite,GYP No.1,gyp.no1.zip,,4.1,8,182,3770,2764000,4.5149,1,midterm-pre/score/lite_score_detail.txt#L379
+lite-20261107-232911,lite,Full-hooked 20261107 dzs,compiler-hooks.zip,,0.34,1,182,3333,2314000,4.3733,1,midterm-pre/score/lite_score_detail.txt#L461
+lite-20261109-190553,lite,IR amended 20261109 zmr,ir_amended.zip,,5.25,11,182,7113,5023000,8.8869,2,midterm-pre/score/lite_score_detail.txt#L543
+lite-20261111-183123,lite,Breadcrumb-fixed 20261111 zmr,breadcrumb.zip,,13.35,29,182,28137,18828000,28.0467,3,midterm-pre/score/lite_score_detail.txt#L625
+lite-20261113-191310,lite,Entry Route and Probes 20261113 zmr,entry_route.zip,,3.55,7,182,7445,2459000,4.1823,1,midterm-pre/score/lite_score_detail.txt#L735
+lite-20261115-200138,lite,Light 20261115 dzs,Light 20261115 dzs.zip,0.1.0a2,8.29,12,182,596,568103,0.4836,1,midterm-pre/score/lite_score_detail.txt#L817
+lite-20261117-090911,lite,Lite Log Preview 20261116 dzs,Lite 05b Log Preview 20261116 dzs.zip,0.1.0a5.post1,15.67,23,182,1056,1246000,1.0682,2,midterm-pre/score/lite_score_detail.txt#L925
+web-20261103-152406,web,,,,0.0,,,,,,,output/ArcBench_web_scores.html
+web-20261103-153515,web,,,,0.0,,,,,,,output/ArcBench_web_scores.html
+web-20261115-210908,web,Light 20261115 dzs,Light 20261115 dzs.zip,0.1.0a2,0.0,,,,,,,output/ArcBench_web_scores.html
+web-20261115-233835,web,Lite Bounded 20261115 dzs,Lite Bounded Runtime 20261115 dzs.zip,0.1.0a4,89.59,385,515,36013,212552000,25.2124,6,midterm-pre/score/web_score_details.txt#L1
+web-20261117-145002,web,Lite 05b Log Preview 20261116 dzs,Lite 05b Log Preview 20261116 dzs.zip,0.1.0a5.post1,5.8,24,515,1022,1330000,1.0732,1,midterm-pre/score/web_score_details.txt#L111
+web-20261118-164601,web,Lite Workflow Groups 20261118 dzs,Lite Workflow Groups 20261118 dzs.zip,0.1.0a6,6.09,27,515,1651,3526000,2.4168,1,midterm-pre/score/web_score_details.txt#L221
+web-20261119-143524,web,Lite History Search 20261119 dzs,Lite History Search 20261119 dzs.zip,0.1.0a6.post1,5.83,29,515,3991,3841000,8.2405,1,midterm-pre/score/web_score_details.txt#L275
+web-20261119-201027,web,Lite 05c Log Labels 20261119 dzs,Lite 05c Log Labels 20261119 dzs.zip,0.1.0a5.post2,7.14,29,515,2012,1637000,1.0853,1,midterm-pre/score/web_score_details.txt#L329
+web-20261120-123809,web,Lite 07a Input Hints 20261120 dzs,Lite 07a Input Hints 20261120 dzs.zip,0.1.0a7,8.84,35,515,786,1081000,1.008,1,midterm-pre/score/web_score_details.txt#L383
+web-20261120-123847,web,Lite 07b Input Hints and Obligations 20261120 dzs,Lite 07b Input Hints and Obligations 20261120 dzs.zip,0.1.0a7.post1,7.2,29,515,1143,2304000,0.9969,1,midterm-pre/score/web_score_details.txt#L437
+web-20261120-211923,web,Lite 07d Scenario Coverage 20261120 dzs.zip,Lite 07d Scenario Coverage 20261120 dzs.zip,0.1.0a7.post3,0.0,,,,,,,output/ArcBench_web_scores.html

@@ -1,0 +1,7 @@
+﻿proposed_variant,model_id,task_subset,fixed_controls,k,target_metric,observed_metric,tests_pct,resolve_pct,tokens,wall_s,ci_low,ci_high,evidence
+full planned,,,,,,,,,,,,,
+without obligation handoff and regression,,,,,,,,,,,,,
+without regression only,,,,,,,,,,,,,
+without append-only transition,,,,,,,,,,,,,
+without deferral,,,,,,,,,,,,,
+single session without batches,,,,,,,,,,,,,
