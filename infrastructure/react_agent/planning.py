@@ -11,11 +11,16 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from infrastructure.react_agent.obligations import plan_obligations, requirement_references
+
 PLAN_INSTRUCTIONS = """Plan the implementation order for a React/Express/SQLite application.
 
-You receive the original requirement contracts and the inventory of frozen browser-test cases.
+You receive the original requirement contracts, explicit requirement references, and the frozen
+browser-test inventory with original source pointers.
 Return {"batches":[{"id":"B1","requirements":["REQ-..."],"depends_on":[],
-"goal":"short implementation goal"}]}.
+"goal":"short implementation goal"}],"obligations":[{"id":"OBL-...",
+"behavior":"observable prerequisite in at most 400 characters","provider_scenario":"SCN-...",
+"case":"exact provider case title"}]}.
 
 Rules:
 - Group requirements that share entities, routes, authentication or the same user workflow.
@@ -26,6 +31,15 @@ Rules:
   later batch.
 - Keep each batch small enough to implement and check together. Do not include test code or
   test assertions; tests are frozen and will be mapped by the controller.
+- Select only supplied reference IDs where a consumer step relies on behavior from a different
+  batch. Put the provider first and include it in the consumer's depends_on. Group related
+  requirements together if they cannot be ordered independently.
+- Describe what the provider must continue to do, including relevant identity, state and allowed
+  alternatives from the source. Keep distinct workflow branches separate. Do not prescribe code,
+  schema or routes unless the original contract requires them.
+- Identify the provider scenario by original ID or full scenario source pointer. Match the specific
+  branch used by the consumer. Copy its exact frozen provider title from the inventory when known.
+  Use null for an unknown title or scenario. A unique scenario match can be bound automatically.
 - Do not invent requirements, omit requirements, or change requirement IDs.
 """
 
@@ -127,8 +141,11 @@ def validate_plan(plan: dict, contracts: dict, manifest: dict | None = None) -> 
     missing = [rid for rid in expected if rid not in seen]
     if missing:
         raise ValueError("Plan is missing implementation ids: " + ", ".join(missing))
+    warnings = list(plan.get("warnings") or [])
+    obligations = plan_obligations(contracts, plan.get("obligations"),
+                                   batches, _cases(manifest), warnings)
     result = {"batches": _topological(batches), "source": str(plan.get("source") or "model"),
-        "warnings": list(plan.get("warnings") or [])}
+        "warnings": warnings, "obligations": obligations}
     return _map_cases(result, manifest)
 
 
@@ -150,8 +167,9 @@ def plan_implementation(contracts: dict, manifest: dict | None = None, *, model=
                         timeout: float = 120, scenario_limit: int = 12) -> tuple[dict, dict]:
     """Ask the model for a plan, then fall back to deterministic grouping on any error."""
     cases = [{"requirement_id": case.get("requirement_id"), "title": case.get("title"),
-              "step_count": case.get("step_count", 0)} for case in _cases(manifest)]
-    request = {"contracts": contracts, "test_inventory": cases}
+              "source": case.get("source"), "step_count": case.get("step_count", 0)} for case in _cases(manifest)]
+    request = {"contracts": contracts, "test_inventory": cases,
+               "requirement_references": list(requirement_references(contracts).values())}
     name = getattr(model, "name", None) if isinstance(getattr(model, "name", None), str) else None
     reasoning = getattr(model, "reasoning", None) if isinstance(getattr(model, "reasoning", None), str) else None
     meta = {"model": name, "reasoning": reasoning, "attempts": []}
@@ -211,8 +229,8 @@ def batch_contract_context(contracts: dict, plan: dict, batch: dict, *, summary_
         "children": contracts.get("children", {}),
         "materials": contracts.get("materials", []),
         "other_requirements": summaries,
-        "context_note": ("Full contracts are included for the current batch and its ancestors. "
-            "Other requirements are summaries only; read input/requirements.yaml when their details are needed."),
+        "context_note": ("Later batches receive new clauses in batch_transition.additional_contracts. "
+            "Consult original source pointers for missing prerequisite details."),
     })
     return payload
 

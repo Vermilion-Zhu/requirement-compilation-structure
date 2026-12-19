@@ -1,0 +1,1097 @@
+{
+  "schema_version": 1,
+  "runs": [
+    {
+      "directory": "plan_batch03_bookstack",
+      "task": "BookStack knowledge base",
+      "source_sha256": "397fb14099fdc678a25fa0f53815bb527f9acf2efb94444eaa2a2cc817d9e739",
+      "requirement_sha256": "655d193b0047c57f494febd6e02f83a631a3fa6b74060d89f3a580c871f40141",
+      "model": {
+        "name": "deepseek-flash",
+        "reasoning": "low"
+      },
+      "official": {
+        "passed": 35,
+        "failed": 0,
+        "score": 100.0,
+        "timestamp": "2026-12-15T00:14:26.915031+08:00"
+      },
+      "internal_status": "ACCEPTANCE_PASSED",
+      "steps": 58,
+      "elapsed_seconds": 1198.4,
+      "implementation_seconds": 954.901,
+      "implementation_usage": {
+        "prompt_tokens": 4171243,
+        "completion_tokens": 67645,
+        "total_tokens": 4238888,
+        "cached_tokens": 3221120,
+        "uncached_tokens": 950123,
+        "hit_rate": 0.772220654610628
+      },
+      "transition_cache": {
+        "prompt_tokens": 786341,
+        "completion_tokens": 12915,
+        "total_tokens": 799256,
+        "cached_tokens": 1408,
+        "uncached_tokens": 784933,
+        "hit_rate": 0.001790571774840686,
+        "requests": 9,
+        "missing_usage": 0,
+        "zero_hits": 8,
+        "reconstructed": true
+      },
+      "empty_replies": 0,
+      "test_generation_usage": {
+        "prompt_tokens": 68595,
+        "completion_tokens": 37387,
+        "total_tokens": 105982,
+        "cached_tokens": 44288,
+        "uncached_tokens": 24307,
+        "hit_rate": 0.6456447262920038
+      },
+      "planning_usage": {
+        "prompt_tokens": 28237,
+        "completion_tokens": 10561,
+        "total_tokens": 38798,
+        "cached_tokens": 0,
+        "uncached_tokens": 28237,
+        "hit_rate": 0.0
+      },
+      "review_usage": {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0
+      },
+      "reviews": 0,
+      "review_seconds": 0,
+      "prefreeze_conflicts": null,
+      "prefreeze_corrections": 0,
+      "checks": 13,
+      "full_checks": 1,
+      "builds": null,
+      "obligations": 23,
+      "bound": 23,
+      "regression_cases": 15,
+      "regression_only_failures": 0,
+      "scheduling": null,
+      "batches": [
+        {
+          "id": "B1",
+          "requirements": 4,
+          "cases": 4,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 23,
+          "elapsed_seconds": 385.102,
+          "checks": 2,
+          "failures_by_case": {
+            "REQ-2.1 / Show login form": 1
+          },
+          "max_failures_same_case_and_source": 1
+        },
+        {
+          "id": "B2",
+          "requirements": 6,
+          "cases": 9,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 9,
+          "elapsed_seconds": 88.12,
+          "checks": 1,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": 0
+        },
+        {
+          "id": "B3",
+          "requirements": 4,
+          "cases": 6,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 3,
+          "elapsed_seconds": 39.196,
+          "checks": 1,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": 0
+        },
+        {
+          "id": "B4",
+          "requirements": 2,
+          "cases": 4,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 3,
+          "elapsed_seconds": 33.106,
+          "checks": 1,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": 0
+        },
+        {
+          "id": "B5",
+          "requirements": 2,
+          "cases": 4,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 5,
+          "elapsed_seconds": 79.983,
+          "checks": 2,
+          "failures_by_case": {
+            "REQ-6.1 / Save an owned recent draft": 1
+          },
+          "max_failures_same_case_and_source": 1
+        },
+        {
+          "id": "B6",
+          "requirements": 1,
+          "cases": 1,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 3,
+          "elapsed_seconds": 31.203,
+          "checks": 1,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": 0
+        },
+        {
+          "id": "B7",
+          "requirements": 1,
+          "cases": 1,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 3,
+          "elapsed_seconds": 39.7,
+          "checks": 1,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": 0
+        },
+        {
+          "id": "B10",
+          "requirements": 1,
+          "cases": 1,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 3,
+          "elapsed_seconds": 29.347,
+          "checks": 1,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": 0
+        },
+        {
+          "id": "B8",
+          "requirements": 1,
+          "cases": 2,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 3,
+          "elapsed_seconds": 32.564,
+          "checks": 1,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": 0
+        },
+        {
+          "id": "B9",
+          "requirements": 2,
+          "cases": 3,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 3,
+          "elapsed_seconds": 94.477,
+          "checks": 1,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": 0
+        }
+      ]
+    },
+    {
+      "directory": "plan_batch03_keep",
+      "task": "Keep personal note management",
+      "source_sha256": "397fb14099fdc678a25fa0f53815bb527f9acf2efb94444eaa2a2cc817d9e739",
+      "requirement_sha256": "6e5c2c65f0cc362831abb04da73c27624703d15f4d8e3adf3e6c2d96fb516863",
+      "model": {
+        "name": "deepseek-flash",
+        "reasoning": "low"
+      },
+      "official": {
+        "passed": 31,
+        "failed": 2,
+        "score": 93.9,
+        "timestamp": "2026-12-15T08:12:57.452374+08:00"
+      },
+      "internal_status": "ACCEPTANCE_PASSED",
+      "steps": 97,
+      "elapsed_seconds": 1982.665,
+      "implementation_seconds": 1631.102,
+      "implementation_usage": {
+        "prompt_tokens": 9182118,
+        "completion_tokens": 104356,
+        "total_tokens": 9286474,
+        "cached_tokens": 8151168,
+        "uncached_tokens": 1030950,
+        "hit_rate": 0.8877219830980173
+      },
+      "transition_cache": {
+        "prompt_tokens": 881654,
+        "completion_tokens": 3439,
+        "total_tokens": 885093,
+        "cached_tokens": 0,
+        "uncached_tokens": 881654,
+        "hit_rate": 0.0,
+        "requests": 10,
+        "missing_usage": 0,
+        "zero_hits": 10,
+        "reconstructed": true
+      },
+      "empty_replies": 0,
+      "test_generation_usage": {
+        "prompt_tokens": 59441,
+        "completion_tokens": 65523,
+        "total_tokens": 124964,
+        "cached_tokens": 38144,
+        "uncached_tokens": 21297,
+        "hit_rate": 0.6417119496643731
+      },
+      "planning_usage": {
+        "prompt_tokens": 24722,
+        "completion_tokens": 8281,
+        "total_tokens": 33003,
+        "cached_tokens": 0,
+        "uncached_tokens": 24722,
+        "hit_rate": 0.0
+      },
+      "review_usage": {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0
+      },
+      "reviews": 0,
+      "review_seconds": 0,
+      "prefreeze_conflicts": null,
+      "prefreeze_corrections": 0,
+      "checks": 33,
+      "full_checks": 2,
+      "builds": null,
+      "obligations": 27,
+      "bound": 0,
+      "regression_cases": 0,
+      "regression_only_failures": 0,
+      "scheduling": null,
+      "batches": [
+        {
+          "id": "B1",
+          "requirements": 1,
+          "cases": 2,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 11,
+          "elapsed_seconds": 181.374,
+          "checks": 2,
+          "failures_by_case": {
+            "REQ-1.1 / Collapse and expand the sidebar": 1
+          },
+          "max_failures_same_case_and_source": null
+        },
+        {
+          "id": "B2",
+          "requirements": 2,
+          "cases": 3,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 1,
+          "elapsed_seconds": 16.003,
+          "checks": 1,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": null
+        },
+        {
+          "id": "B7",
+          "requirements": 1,
+          "cases": 1,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 1,
+          "elapsed_seconds": 14.008,
+          "checks": 1,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": null
+        },
+        {
+          "id": "B3",
+          "requirements": 2,
+          "cases": 4,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 5,
+          "elapsed_seconds": 55.436,
+          "checks": 2,
+          "failures_by_case": {
+            "REQ-2.1 / Separate pinned and regular notes into sections": 1
+          },
+          "max_failures_same_case_and_source": null
+        },
+        {
+          "id": "B4",
+          "requirements": 2,
+          "cases": 6,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 5,
+          "elapsed_seconds": 73.089,
+          "checks": 2,
+          "failures_by_case": {
+            "REQ-2.4 / Dismiss deletion notification and retain deleted note": 1
+          },
+          "max_failures_same_case_and_source": null
+        },
+        {
+          "id": "B5",
+          "requirements": 1,
+          "cases": 3,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 15,
+          "elapsed_seconds": 284.177,
+          "checks": 5,
+          "failures_by_case": {
+            "REQ-2.6 / Undo archiving and restore note to Notes": 2,
+            "REQ-2.6 / Unarchive only the selected archived note": 2
+          },
+          "max_failures_same_case_and_source": null
+        },
+        {
+          "id": "B6",
+          "requirements": 1,
+          "cases": 2,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 1,
+          "elapsed_seconds": 20.592,
+          "checks": 1,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": null
+        },
+        {
+          "id": "B8",
+          "requirements": 2,
+          "cases": 6,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 45,
+          "elapsed_seconds": 614.023,
+          "checks": 10,
+          "failures_by_case": {
+            "REQ-2.8 / Remove an assigned label and keep the other labeled note": 9
+          },
+          "max_failures_same_case_and_source": null
+        },
+        {
+          "id": "B11",
+          "requirements": 2,
+          "cases": 2,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 9,
+          "elapsed_seconds": 122.795,
+          "checks": 4,
+          "failures_by_case": {
+            "REQ-5.1 / Save settings and discard canceled changes": 2,
+            "REQ-5.2 / Switch between grid and list layouts": 1
+          },
+          "max_failures_same_case_and_source": null
+        },
+        {
+          "id": "B9",
+          "requirements": 1,
+          "cases": 2,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 1,
+          "elapsed_seconds": 17.699,
+          "checks": 1,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": null
+        },
+        {
+          "id": "B10",
+          "requirements": 1,
+          "cases": 2,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 3,
+          "elapsed_seconds": 133.396,
+          "checks": 2,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": null
+        }
+      ]
+    },
+    {
+      "directory": "plan_batch04_bookstack",
+      "task": "BookStack knowledge base",
+      "source_sha256": "3c8035ecbdaf3347e55984f96af0587a7a1df799b04976b343b423eff889ebce",
+      "requirement_sha256": "655d193b0047c57f494febd6e02f83a631a3fa6b74060d89f3a580c871f40141",
+      "model": {
+        "name": "deepseek-flash",
+        "reasoning": "low"
+      },
+      "official": {
+        "passed": 35,
+        "failed": 0,
+        "score": 100.0,
+        "timestamp": "2026-12-15T09:56:47.249016+08:00"
+      },
+      "internal_status": "ACCEPTANCE_PASSED",
+      "steps": 29,
+      "elapsed_seconds": 697.502,
+      "implementation_seconds": 489.633,
+      "implementation_usage": {
+        "prompt_tokens": 1387287,
+        "completion_tokens": 28252,
+        "total_tokens": 1415539,
+        "cached_tokens": 1304064,
+        "uncached_tokens": 83223,
+        "hit_rate": 0.9400102502221963
+      },
+      "transition_cache": {
+        "requests": 7,
+        "missing_usage": 0,
+        "zero_hits": 0,
+        "prompt_tokens": 473002,
+        "cached_tokens": 445952,
+        "uncached_tokens": 27050,
+        "hit_rate": 0.9428120811328493
+      },
+      "empty_replies": 0,
+      "test_generation_usage": {
+        "prompt_tokens": 68808,
+        "completion_tokens": 32304,
+        "total_tokens": 101112,
+        "cached_tokens": 44288,
+        "uncached_tokens": 24520,
+        "hit_rate": 0.643646087664225
+      },
+      "planning_usage": {
+        "prompt_tokens": 28318,
+        "completion_tokens": 8625,
+        "total_tokens": 36943,
+        "cached_tokens": 0,
+        "uncached_tokens": 28318,
+        "hit_rate": 0.0
+      },
+      "review_usage": {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0
+      },
+      "reviews": 0,
+      "review_seconds": 0,
+      "prefreeze_conflicts": null,
+      "prefreeze_corrections": 0,
+      "checks": 12,
+      "full_checks": 1,
+      "builds": {
+        "executed": 7,
+        "reused": 5
+      },
+      "obligations": 19,
+      "bound": 19,
+      "regression_cases": 8,
+      "regression_only_failures": 0,
+      "scheduling": null,
+      "batches": [
+        {
+          "id": "B1",
+          "requirements": 2,
+          "cases": 2,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 16,
+          "elapsed_seconds": 163.774,
+          "checks": 3,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": 0
+        },
+        {
+          "id": "B2",
+          "requirements": 2,
+          "cases": 2,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 1,
+          "elapsed_seconds": 7.534,
+          "checks": 1,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": 0
+        },
+        {
+          "id": "B3",
+          "requirements": 6,
+          "cases": 9,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 3,
+          "elapsed_seconds": 34.501,
+          "checks": 1,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": 0
+        },
+        {
+          "id": "B4",
+          "requirements": 6,
+          "cases": 10,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 2,
+          "elapsed_seconds": 30.424,
+          "checks": 1,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": 0
+        },
+        {
+          "id": "B5",
+          "requirements": 4,
+          "cases": 6,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 4,
+          "elapsed_seconds": 110.477,
+          "checks": 2,
+          "failures_by_case": {
+            "REQ-6.1 / Publish a page from a book": 1,
+            "REQ-6.1 / Save an owned recent draft": 1,
+            "REQ-6.2 / Confirm draft deletion": 1,
+            "REQ-6.4 / Read selected page": 1,
+            "REQ-6.4 / Reopen page editor": 1
+          },
+          "max_failures_same_case_and_source": 1
+        },
+        {
+          "id": "B6",
+          "requirements": 1,
+          "cases": 2,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 1,
+          "elapsed_seconds": 10.683,
+          "checks": 1,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": 0
+        },
+        {
+          "id": "B7",
+          "requirements": 2,
+          "cases": 3,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 1,
+          "elapsed_seconds": 11.433,
+          "checks": 1,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": 0
+        },
+        {
+          "id": "B8",
+          "requirements": 1,
+          "cases": 1,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 1,
+          "elapsed_seconds": 46.077,
+          "checks": 1,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": 0
+        }
+      ]
+    },
+    {
+      "directory": "plan_batch04_keep",
+      "task": "Keep personal note management",
+      "source_sha256": "3c8035ecbdaf3347e55984f96af0587a7a1df799b04976b343b423eff889ebce",
+      "requirement_sha256": "6e5c2c65f0cc362831abb04da73c27624703d15f4d8e3adf3e6c2d96fb516863",
+      "model": {
+        "name": "deepseek-flash",
+        "reasoning": "low"
+      },
+      "official": {
+        "passed": 32,
+        "failed": 1,
+        "score": 97.0,
+        "timestamp": "2026-12-15T09:59:42.830910+08:00"
+      },
+      "internal_status": "ACCEPTANCE_PASSED",
+      "steps": 30,
+      "elapsed_seconds": 833.521,
+      "implementation_seconds": 507.32,
+      "implementation_usage": {
+        "prompt_tokens": 1416727,
+        "completion_tokens": 31649,
+        "total_tokens": 1448376,
+        "cached_tokens": 1335424,
+        "uncached_tokens": 81303,
+        "hit_rate": 0.9426120911085905
+      },
+      "transition_cache": {
+        "requests": 7,
+        "missing_usage": 0,
+        "zero_hits": 0,
+        "prompt_tokens": 405629,
+        "cached_tokens": 379264,
+        "uncached_tokens": 26365,
+        "hit_rate": 0.9350021817966664
+      },
+      "empty_replies": 0,
+      "test_generation_usage": {
+        "prompt_tokens": 59654,
+        "completion_tokens": 58173,
+        "total_tokens": 117827,
+        "cached_tokens": 38144,
+        "uncached_tokens": 21510,
+        "hit_rate": 0.6394206591343413
+      },
+      "planning_usage": {
+        "prompt_tokens": 24890,
+        "completion_tokens": 9516,
+        "total_tokens": 34406,
+        "cached_tokens": 0,
+        "uncached_tokens": 24890,
+        "hit_rate": 0.0
+      },
+      "review_usage": {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0
+      },
+      "reviews": 0,
+      "review_seconds": 0,
+      "prefreeze_conflicts": null,
+      "prefreeze_corrections": 0,
+      "checks": 15,
+      "full_checks": 2,
+      "builds": {
+        "executed": 8,
+        "reused": 7
+      },
+      "obligations": 27,
+      "bound": 27,
+      "regression_cases": 13,
+      "regression_only_failures": 0,
+      "scheduling": null,
+      "batches": [
+        {
+          "id": "B1",
+          "requirements": 2,
+          "cases": 4,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 13,
+          "elapsed_seconds": 169.679,
+          "checks": 2,
+          "failures_by_case": {
+            "REQ-2.2 / Autosave a note when closing the editor": 1
+          },
+          "max_failures_same_case_and_source": 1
+        },
+        {
+          "id": "B2",
+          "requirements": 3,
+          "cases": 5,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 1,
+          "elapsed_seconds": 12.611,
+          "checks": 1,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": 0
+        },
+        {
+          "id": "B3",
+          "requirements": 2,
+          "cases": 6,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 4,
+          "elapsed_seconds": 73.981,
+          "checks": 2,
+          "failures_by_case": {
+            "REQ-2.4 / Dismiss deletion notification while keeping the note in Trash": 1,
+            "REQ-2.5 / Keep a deleted note in Trash after reload": 1,
+            "REQ-2.5 / Empty Trash permanently while preserving active notes": 1
+          },
+          "max_failures_same_case_and_source": 1
+        },
+        {
+          "id": "B4",
+          "requirements": 2,
+          "cases": 5,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 1,
+          "elapsed_seconds": 12.518,
+          "checks": 1,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": 0
+        },
+        {
+          "id": "B5",
+          "requirements": 2,
+          "cases": 4,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 1,
+          "elapsed_seconds": 12.561,
+          "checks": 1,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": 0
+        },
+        {
+          "id": "B8",
+          "requirements": 2,
+          "cases": 2,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 3,
+          "elapsed_seconds": 34.441,
+          "checks": 2,
+          "failures_by_case": {
+            "REQ-5.1 / Save settings and discard canceled changes": 1
+          },
+          "max_failures_same_case_and_source": 1
+        },
+        {
+          "id": "B6",
+          "requirements": 2,
+          "cases": 5,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 1,
+          "elapsed_seconds": 15.052,
+          "checks": 1,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": 0
+        },
+        {
+          "id": "B7",
+          "requirements": 1,
+          "cases": 2,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 6,
+          "elapsed_seconds": 151.534,
+          "checks": 3,
+          "failures_by_case": {
+            "REQ-4.1 / Search title and content with highlight regions": 1
+          },
+          "max_failures_same_case_and_source": 1
+        }
+      ]
+    },
+    {
+      "directory": "plan_batch04_railway",
+      "task": "12306 railway travel",
+      "source_sha256": "3c8035ecbdaf3347e55984f96af0587a7a1df799b04976b343b423eff889ebce",
+      "requirement_sha256": "ef13f36e044a6058d700858ac11a164eea0c7468adb1969e380f529b2fa00c29",
+      "model": {
+        "name": "deepseek-flash",
+        "reasoning": "low"
+      },
+      "official": {
+        "passed": 50,
+        "failed": 92,
+        "score": 35.2,
+        "timestamp": "2026-12-15T13:07:54.104467+08:00"
+      },
+      "internal_status": "FAILED",
+      "steps": 423,
+      "elapsed_seconds": 7876.592,
+      "implementation_seconds": 6992.238,
+      "implementation_usage": {
+        "prompt_tokens": 189768382,
+        "completion_tokens": 498160,
+        "total_tokens": 190266542,
+        "cached_tokens": 188782464,
+        "uncached_tokens": 985918,
+        "hit_rate": 0.9948046245132659
+      },
+      "transition_cache": {
+        "requests": 6,
+        "missing_usage": 0,
+        "zero_hits": 0,
+        "prompt_tokens": 955135,
+        "cached_tokens": 903936,
+        "uncached_tokens": 51199,
+        "hit_rate": 0.9463960591958205
+      },
+      "empty_replies": 256,
+      "test_generation_usage": {
+        "prompt_tokens": 1723968,
+        "completion_tokens": 145952,
+        "total_tokens": 1869920,
+        "cached_tokens": 1578624,
+        "uncached_tokens": 145344,
+        "hit_rate": 0.9156921706203364
+      },
+      "planning_usage": {
+        "prompt_tokens": 162829,
+        "completion_tokens": 25738,
+        "total_tokens": 188567,
+        "cached_tokens": 0,
+        "uncached_tokens": 162829,
+        "hit_rate": 0.0
+      },
+      "review_usage": {
+        "prompt_tokens": 7090,
+        "completion_tokens": 5323,
+        "total_tokens": 12413,
+        "cached_tokens": 0,
+        "uncached_tokens": 7090,
+        "hit_rate": 0.0
+      },
+      "reviews": 2,
+      "review_seconds": 34.529,
+      "prefreeze_conflicts": null,
+      "prefreeze_corrections": 0,
+      "checks": 285,
+      "full_checks": 0,
+      "builds": {
+        "executed": 30,
+        "reused": 256
+      },
+      "obligations": 94,
+      "bound": 87,
+      "regression_cases": 21,
+      "regression_only_failures": 0,
+      "scheduling": null,
+      "batches": [
+        {
+          "id": "B1",
+          "requirements": 1,
+          "cases": 1,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 26,
+          "elapsed_seconds": 258.583,
+          "checks": 3,
+          "failures_by_case": {
+            "REQ-1.1 / Browse public homepage and banner carousel": 1
+          },
+          "max_failures_same_case_and_source": 1
+        },
+        {
+          "id": "B2",
+          "requirements": 6,
+          "cases": 12,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 11,
+          "elapsed_seconds": 179.303,
+          "checks": 3,
+          "failures_by_case": {
+            "REQ-2.1.1 / Open traveler registration": 1,
+            "REQ-2.1.2 / Create durable traveler account and sign in after reload": 2,
+            "REQ-2.1.3 / Reject duplicate passport registration": 1,
+            "REQ-2.1.3 / Reject duplicate username registration": 1
+          },
+          "max_failures_same_case_and_source": 1
+        },
+        {
+          "id": "B4",
+          "requirements": 7,
+          "cases": 12,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 25,
+          "elapsed_seconds": 373.906,
+          "checks": 7,
+          "failures_by_case": {
+            "REQ-3.1.1 / Open public station and date selectors": 1,
+            "REQ-3.1.2 / Choose Beijing from alphabetical selector": 1,
+            "REQ-3.1.3 / Select departure date 2026-07-21": 1,
+            "REQ-3.2 / Search Shanghai to Beijing and preserve criteria": 2,
+            "REQ-3.2 / Reject empty departure place": 1,
+            "REQ-3.2 / Reject empty arrival place": 1,
+            "REQ-3.3.1 / Inspect G1001 fare and available other class": 6,
+            "REQ-3.3.2 / Observe Shanghai to Lhasa with no direct trains": 2
+          },
+          "max_failures_same_case_and_source": 1
+        },
+        {
+          "id": "B17",
+          "requirements": 6,
+          "cases": 9,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 15,
+          "elapsed_seconds": 160.92,
+          "checks": 5,
+          "failures_by_case": {
+            "REQ-9.1 / Browse travel guide category content": 4
+          },
+          "max_failures_same_case_and_source": 1
+        },
+        {
+          "id": "B3",
+          "requirements": 5,
+          "cases": 16,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 7,
+          "elapsed_seconds": 93.871,
+          "checks": 2,
+          "failures_by_case": {
+            "REQ-2.2.3 / Open registration from login": 1
+          },
+          "max_failures_same_case_and_source": 1
+        },
+        {
+          "id": "B5",
+          "requirements": 9,
+          "cases": 9,
+          "status": "PASSED",
+          "entered": true,
+          "steps": 15,
+          "elapsed_seconds": 265.105,
+          "checks": 4,
+          "failures_by_case": {
+            "REQ-3.4.1 / Resubmit changed date 2026-07-22": 1,
+            "REQ-3.5.1 / Toggle Departure Time sorting": 2,
+            "REQ-3.5.2 / Toggle Travel time sorting": 2,
+            "REQ-3.5.3 / Toggle Arrival Time sorting for direct trains": 3
+          },
+          "max_failures_same_case_and_source": 1
+        },
+        {
+          "id": "B6",
+          "requirements": 4,
+          "cases": 4,
+          "status": "IN_PROGRESS",
+          "entered": true,
+          "steps": 324,
+          "elapsed_seconds": 5641.823,
+          "checks": 261,
+          "failures_by_case": {
+            "REQ-4.1 / Show feasible transfer plans and segment details": 261
+          },
+          "max_failures_same_case_and_source": 257
+        },
+        {
+          "id": "B7",
+          "requirements": 3,
+          "cases": 4,
+          "status": "PENDING",
+          "entered": false,
+          "steps": 0,
+          "elapsed_seconds": 0.0,
+          "checks": 0,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": 0
+        },
+        {
+          "id": "B8",
+          "requirements": 4,
+          "cases": 7,
+          "status": "PENDING",
+          "entered": false,
+          "steps": 0,
+          "elapsed_seconds": 0.0,
+          "checks": 0,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": 0
+        },
+        {
+          "id": "B9",
+          "requirements": 7,
+          "cases": 10,
+          "status": "PENDING",
+          "entered": false,
+          "steps": 0,
+          "elapsed_seconds": 0.0,
+          "checks": 0,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": 0
+        },
+        {
+          "id": "B10",
+          "requirements": 7,
+          "cases": 16,
+          "status": "PENDING",
+          "entered": false,
+          "steps": 0,
+          "elapsed_seconds": 0.0,
+          "checks": 0,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": 0
+        },
+        {
+          "id": "B11",
+          "requirements": 9,
+          "cases": 9,
+          "status": "PENDING",
+          "entered": false,
+          "steps": 0,
+          "elapsed_seconds": 0.0,
+          "checks": 0,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": 0
+        },
+        {
+          "id": "B16",
+          "requirements": 4,
+          "cases": 4,
+          "status": "PENDING",
+          "entered": false,
+          "steps": 0,
+          "elapsed_seconds": 0.0,
+          "checks": 0,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": 0
+        },
+        {
+          "id": "B12",
+          "requirements": 5,
+          "cases": 7,
+          "status": "PENDING",
+          "entered": false,
+          "steps": 0,
+          "elapsed_seconds": 0.0,
+          "checks": 0,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": 0
+        },
+        {
+          "id": "B13",
+          "requirements": 3,
+          "cases": 3,
+          "status": "PENDING",
+          "entered": false,
+          "steps": 0,
+          "elapsed_seconds": 0.0,
+          "checks": 0,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": 0
+        },
+        {
+          "id": "B14",
+          "requirements": 11,
+          "cases": 17,
+          "status": "PENDING",
+          "entered": false,
+          "steps": 0,
+          "elapsed_seconds": 0.0,
+          "checks": 0,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": 0
+        },
+        {
+          "id": "B15",
+          "requirements": 2,
+          "cases": 2,
+          "status": "PENDING",
+          "entered": false,
+          "steps": 0,
+          "elapsed_seconds": 0.0,
+          "checks": 0,
+          "failures_by_case": {},
+          "max_failures_same_case_and_source": 0
+        }
+      ]
+    }
+  ]
+}

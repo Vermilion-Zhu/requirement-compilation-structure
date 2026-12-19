@@ -1,8 +1,8 @@
 import { expect, type Locator, type Page } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 
-type Target = { role?: string; name?: string; text?: string; declaration?: string; within?: Target };
-type Step = { op: string; target?: Target; value?: string | number; key?: string; url?: string; check?: string };
+type Target = { role?: string; name?: string; text?: string; declaration?: string; within?: Target; has?: Target };
+type Step = { op: string; target?: Target; value?: string | number | boolean; key?: string; url?: string; check?: string };
 type Declaration = { id: string; role: string; label: string; container?: string;
   default_accessible_name?: string; resolved_accessible_name?: string };
 export type CasePlan = { requirement_id: string; title: string; source: string;
@@ -33,7 +33,10 @@ function locate(scope: Page | Locator, target: Target, variables: Record<string,
   if (!role) throw new Error("A target needs a declared role or text");
   const name = target.name !== undefined ? interpolate(target.name, variables) : declaration
     ? declaredName(declaration.resolved_accessible_name ?? declaration.default_accessible_name ?? declaration.label, variables) : undefined;
-  return parent.getByRole(role as Parameters<Page["getByRole"]>[0], { name, exact: true });
+  const result = parent.getByRole(role as Parameters<Page["getByRole"]>[0], { name, exact: true });
+  if (!target.has) return result;
+  const page = "page" in scope ? scope.page() : scope;
+  return result.filter({ has: locate(page, target.has, variables, declarations) });
 }
 
 export async function execute(page: Page, plan: CasePlan, declarations: Record<string, Declaration>, applicationURL?: string): Promise<void> {
@@ -76,6 +79,7 @@ export async function execute(page: Page, plan: CasePlan, declarations: Record<s
           case "visible": await expect(locator).toBeVisible(); break;
           case "hidden": await expect(locator).toBeHidden(); break;
           case "count": await expect(locator).toHaveCount(value as number); break;
+          case "checked": await expect(locator).toBeChecked({ checked: value as boolean }); break;
           case "text": await expect(locator).toHaveText(value as string); break;
           case "contains_text": await expect(locator).toContainText(value as string); break;
           case "not_contains_text": await expect(locator).not.toContainText(value as string); break;
