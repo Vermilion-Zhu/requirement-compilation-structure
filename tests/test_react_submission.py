@@ -88,8 +88,8 @@ class ReactSubmissionTests(unittest.TestCase):
         self.assertTrue(report["behavior_verified"])
         self.assertGreaterEqual(report["elapsed_seconds"], report["test_generation"]["elapsed_seconds"])
         self.assertTrue((Path(report["evidence"]) / "tests/acceptance-manifest.json").is_file())
-        self.assertEqual(json.loads((self.output / ".arc/react-submission.json").read_text()), report)
-        implementation = json.loads((self.output / ".arc/react-report.json").read_text())
+        self.assertEqual(json.loads((self.output / ".arc/react-submission.json").read_text(encoding="utf-8")), report)
+        implementation = json.loads((self.output / ".arc/react-report.json").read_text(encoding="utf-8"))
         self.assertTrue(implementation["acceptance_source_hashes"])
 
     def test_collection_failure_keeps_its_error_and_allows_unverified_implementation(self):
@@ -115,7 +115,7 @@ class ReactSubmissionTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "compiler failure"):
             self.compile()
         self.implementation.generate.assert_not_called()
-        report = json.loads((self.output / ".arc/react-submission.json").read_text())
+        report = json.loads((self.output / ".arc/react-submission.json").read_text(encoding="utf-8"))
         self.assertEqual(report["status"], "FAILED")
         self.assertFalse(report["behavior_verified"])
 
@@ -161,7 +161,7 @@ class ReactSubmissionTests(unittest.TestCase):
         retry = self.tests.generate.call_args.args[0]
         self.assertEqual(len(retry), 2)
         self.assertEqual(json.loads(retry[-1]["content"])["missing_scenarios"], [second["source"]])
-        manifest = json.loads((Path(report["evidence"]) / "tests/acceptance-manifest.json").read_text())
+        manifest = json.loads((Path(report["evidence"]) / "tests/acceptance-manifest.json").read_text(encoding="utf-8"))
         self.assertEqual([case["scenario_id"] for case in manifest["cases"]], [first["source"], second["source"]])
         self.assertTrue(report["behavior_verified"])
 
@@ -177,7 +177,7 @@ class ReactSubmissionTests(unittest.TestCase):
                                            ({"cases": [second, {**first, "title": "Unrequested"}]}, {})]
         with patch("infrastructure.react_agent.submission.BrowserSuite.collect", return_value={"passed": True}):
             report = self.compile(checker=lambda *_: {"passed": True})
-        manifest = json.loads((Path(report["evidence"]) / "tests/acceptance-manifest.json").read_text())
+        manifest = json.loads((Path(report["evidence"]) / "tests/acceptance-manifest.json").read_text(encoding="utf-8"))
         self.assertEqual([case["title"] for case in manifest["cases"]], ["R / Greeting", "R / Dismiss"])
         self.assertEqual(self.tests.generate.call_count, 2)
         self.assertEqual(report["test_generation"]["unrecovered_siblings"], [])
@@ -213,7 +213,7 @@ class ReactSubmissionTests(unittest.TestCase):
                                            ({"cases": [second]}, {})]
         with patch("infrastructure.react_agent.submission.BrowserSuite.collect", return_value={"passed": True}):
             report = self.compile(checker=lambda *_: {"passed": True})
-        manifest = json.loads((Path(report["evidence"]) / "tests/acceptance-manifest.json").read_text())
+        manifest = json.loads((Path(report["evidence"]) / "tests/acceptance-manifest.json").read_text(encoding="utf-8"))
         self.assertEqual([case["title"] for case in manifest["cases"]], ["R / Greeting", "R / Dismiss"])
         self.assertEqual(self.tests.generate.call_count, 3)
         request = json.loads(self.tests.generate.call_args.args[0][-1]["content"])
@@ -311,7 +311,7 @@ class ReactSubmissionTests(unittest.TestCase):
             report = self.compile(checker=lambda *_: {"passed": True, "acceptance": {
                 "passed": True, "requirements": {"R": {"status": "PASSED"}}}})
         self.implementation.generate.assert_called()
-        manifest = json.loads((Path(report["evidence"]) / "tests/acceptance-manifest.json").read_text())
+        manifest = json.loads((Path(report["evidence"]) / "tests/acceptance-manifest.json").read_text(encoding="utf-8"))
         self.assertEqual([case["scenario_id"] for case in manifest["cases"]], [first["source"]])
         self.assertEqual(manifest["uncovered_scenarios"], [second["source"]])
         self.assertEqual(report["uncovered_scenarios"], [second["source"]])
@@ -406,7 +406,7 @@ class ReactSubmissionTests(unittest.TestCase):
                    return_value={"passed": False, "kind": "TEST_SUITE_ERROR"}):
             report = self.compile(checker=lambda *_: {"passed": True})
         self.assertEqual(report["test_generation"]["batches"], 2)
-        manifest = json.loads((Path(report["evidence"]) / "tests/acceptance-manifest.json").read_text())
+        manifest = json.loads((Path(report["evidence"]) / "tests/acceptance-manifest.json").read_text(encoding="utf-8"))
         self.assertEqual({case["requirement_id"] for case in manifest["cases"]}, {"R0", "R1", "R2"})
 
 
