@@ -1,6 +1,6 @@
 # Requirement Compiler Lite
 
-本分支面向 ArcBench 网站生成任务，将 `requirements.yaml`、Given/When/Then 验收场景和参考图转换为 React + Express + SQLite 应用。当前 Agent 开发候选版本展示为 **Lite 0.1.0a3**，开发分支为 `experiment/react-lite`。
+本分支面向 ArcBench 网站生成任务，将 `requirements.yaml`、Given/When/Then 验收场景和参考图转换为 React + Express + SQLite 应用。当前 Agent 版本为 **Lite 0.1.0a3**，`experiment/lite-plan-batches` 在轻量引擎上试验分批实现与 obligation 交接。
 
 轻量引擎使用保留原文的需求契约、独立生成的浏览器测试和单会话 ReAct 实现循环。当前送测路径采用结构化测试计划，控制器将计划编译为 Playwright 并冻结后交给实现 Agent 验收。普通 Playwright 源码生成处于可行性实验阶段。
 
@@ -305,6 +305,61 @@ uv run main.py input --output-dir outputs/demo --engine react
 ```
 
 `REACT_PLAYWRIGHT_CLI` 留空时自动准备工具。运行器的文件工具限制输入和输出路径，命令工具以宿主进程权限执行。子应用和测试进程清除模型密钥环境变量。部署环境负责进程和文件访问隔离。
+
+### 实现计划与分批验收（实验）
+
+Lite 使用一套冻结验收套件，在单会话内实现。实验模式用一次规划请求划分批次，并从需求步骤中的显式 `\ref[requirement](...)` 选择跨批前置行为。
+例如，BookStack 的草稿删除批次依赖前序批次允许登录用户保存自己拥有的草稿，并从所属书籍的 `Page list` 重新打开草稿。
+每条 obligation 包含原文指针、提供和消费需求、对应批次、可观察行为，以及能定位到提供方具体场景的冻结用例（如有）。规划只接收需求契约和用例清单。模型规划失败时，确定性分组仍会附上跨批原文引用，供实现 Agent 查阅。
+
+```powershell
+uv run main.py input --output-dir outputs/demo --engine react --plan-batches
+# 或
+$env:REACT_PLAN_BATCHES='1'
+uv run main.py input --output-dir outputs/demo --engine react
+```
+
+首条消息包含首批及其祖先的契约、全局 UI 声明与默认约定、其他需求摘要和首批义务。切批只在下一条工具观察中追加 `batch_transition`，其中 `current_batch` 指定当前批，`additional_contracts` 补齐尚未发送的原文，`incoming_obligations` 交接前置行为和证据。已发消息保持不变，使后续请求可以复用已有前缀。实际命中量取决于服务端。
+
+规划可给出提供方的 `provider_scenario` 原始 ID 或场景指针。控制器在对应需求的冻结清单中校验场景出处和标题。缺少标题时，只有指定场景唯一命中用例，或提供方只有一个场景且唯一命中，才自动绑定。标题与场景冲突、来源过宽或分支不明时保留义务和 `binding` 原因。只有实际执行的匹配用例能更新 `last_evidence`。
+
+`verify` 检查当前批用例，并在同一次构建和浏览器验收中加入最多两条前序回归。优先复验失败的用例，再检查缺少证据或应用已变化的用例。同一应用指纹下已有通过证据的用例会跳过此次前序回归。前序回归失败会返回关联 obligation 和原文指针，当前批不能记为通过。
+
+优先直接调用 `verify`，遇到具体失败再补针对性检查。分批模式下，手动 `npm run build`、批次验收和全量验收共享本次运行的成功构建。复用前核对应用指纹和前后端 `dist` 内容。根目录或 `scripts/` 中按 `check.mjs`、`check2.mts`、`check-b3.mjs` 等约定命名的临时诊断脚本不参与应用指纹。每次验收仍启动服务、检查健康端点并运行所选用例。
+
+浏览器计划在冻结前校正同类记录变量与所属区域的错配，以及可唯一定位到刚出现的反馈容器的同名操作。复选框可用 `check=checked` 和布尔值检查状态。编译器拒绝精确文本与断言值的确定性矛盾，也拒绝连续断言中已经确认命中多项的单元素定位。校验失败沿用原有的一次重新生成机会。重复记录可用 `{"role":"article","has":{"text":"D2001"}}` 限定所属容器，再在该容器上检查等待时间。
+
+分批模式下，同一用例在同一阶段连续两次真实断言失败，触发只读复核。复核只接收原始需求契约、冻结用例和相关 UI 声明，结论需有原文引用。每个用例至多一次，整轮上限为场景数除以 25 向上取整，最少 2 次，最多 8 次。每次最多 45 秒且不超过剩余时间的四分之一，不足 5 秒跳过。复核结论不能直接改变冻结测试或验收结果。
+
+#### 第 05 轮的批次暂缓与恢复
+
+1. 当前应用指纹和选择的用例均未变化时，重复请求会返回上次断言失败的证据。构建失败、环境异常和冻结套件变动不能作为暂缓依据。
+2. 模型可单独提交 `{"tool":"defer_batch","reason":"TEST_CONFLICT","requirements":["REQ-4.1"],"evidence_steps":[106,108],"summary":"原始行为与断言的冲突"}`，原因也可为 `NO_PROGRESS`。控制器校验失败归属、源码指纹、最新步骤及关联证据。需要有同一用例重复失败或至少六轮停滞的记录。
+3. 真实断言失败后，应用未变且连续两次空回复会自动暂缓。停滞六轮提醒，十轮暂缓。反复修改仍无改善的验收也有十次上限。分批自动扩轮只看最近 20 轮的批次通过及验收进展，显式轮次和时间上限继续生效。
+4. 暂缓批次记为 `DEFERRED`。只有相关 obligation 均绑定且在当前应用指纹下通过时，下游才能使用该前置批次的部分成果。依赖不满足时标记 `BLOCKED`，优先推进其他可执行批次。
+5. 没有可直接执行的批次时，优先恢复阻塞较多下游的批次。每个暂缓批次最多恢复一次，最多六轮。调度结束后完整运行冻结套件并收集所有失败。已知问题仍未解决或全量修复停滞时返回 `PARTIAL`，保留实际验收结果和可运行应用。恢复结束仍无法正常构建或验收时记录 `RECOVERY_FAILED`。时间或轮次耗尽仍可导致提前终止。
+
+主要诊断字段位于 `OUTPUT/.arc/` 下。
+
+| 文件 | 重点字段 |
+| --- | --- |
+| `implementation-plan.json` | 批次、义务、冻结用例与 `binding` 绑定结果 |
+| `react-report.json` | `batch_metrics` 中各批耗时与用量、`first_request_usage` 中首个有效模型回复的用量。`transition_cache` 只汇总会话内切批后的首请求，按输入 token 加权计算 `hit_rate`，单列 `zero_hits` 和 `missing_usage` |
+| `react-report.json` | `builds.executed/reused`、`batch_checks` 的选中和暂缓回归、`regression_only_failures`、义务最近证据。`test_reviews` 单列复核用量和耗时，复核耗时已计入 `tool_seconds` |
+| `react-report.json` | `batch_events` 记录进入、阻塞、暂缓、恢复和证据步骤。`scheduling` 汇总覆盖率、历史暂缓和阻塞、恢复成功、停滞轮次、避免的重复验收、策略阈值及扩轮记录。`final_cases` 保存最近一次全量用例状态 |
+| `react-submission.json` | `test_generation.semantic_corrections` 和 `semantic_conflicts` 保存冻结前修正和拦截。`plan` 保存规划耗时、用量和 `bindings` 分布。运行结束同步 `scheduling` |
+
+实战使用 BookStack、Keep 和 Railway，固定 `deepseek-flash` 与推理档位。发布包可用 `uv run python scripts/package.py --engine react --plan-batches` 将开关写入 `agent-release.json`。
+
+#### 实验数据
+
+[第 03、04 轮基线](experiments/lite-batch-baseline.json) 保存五份实战数据。平台评测结束并取回产物后，可在仓库根目录按同一口径导出下一轮。
+
+```powershell
+uv run python scripts/summarize_batch_runs.py output/plan_batch05_bookstack output/plan_batch05_keep output/plan_batch05_railway -o experiments/lite-batch05.json
+```
+
+脚本只读输入目录。官方成绩来自 `.arc/runner-events.jsonl`，缺失时保留空值。内部用例通过和进入批次的覆盖率单独统计。第 03 轮切批缓存用量由历史轨迹重建，标有 `reconstructed`。输入、输出和缓存按测试生成、规划、实现及复核分开统计。耗时已包含在总生成用时内。汇总不估算实际账单，保留原始产物以便核查。
 
 ### 原十三阶段入口
 

@@ -6,11 +6,13 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
+from time import monotonic
 import unittest
+from unittest.mock import Mock
 import yaml
 
 from infrastructure.react_agent.requirements import compile_requirements, resolve_source
-from infrastructure.react_agent.test_plan import compile_plan, resolve_names, validate_plan
+from infrastructure.react_agent.test_plan import FailureReview, compile_plan, resolve_names, validate_plan
 from infrastructure.react_agent.verification import BrowserSuite
 
 
@@ -81,6 +83,85 @@ description: 'Click Save to show "Saved"(role=status) with "Undo"(role=button). 
         plan = self.plan()
         plan["cases"][0]["steps"][2]["target"]["within"] = {"role": "main"}
         validate_plan(self.raw, self.contracts, plan)
+
+    def test_scoped_record_action_uses_its_own_title_but_leaves_unrelated_keys_alone(self):
+        plan = self.plan()
+        case = plan["cases"][0]
+        case["variables"] = {key: {"value": key} for key in ("title", "other_title", "category")}
+        self.contracts["ui_declarations"].append({"id": "UI-3", "role": "button", "label": "Open {title}"})
+        for name in ("${category}", "${other_title}"):
+            case["steps"].insert(1, {"op": "click", "target": {"declaration": "UI-3",
+                "within": {"role": "region", "name": name}}})
+        changes = []
+        steps = validate_plan(self.raw, self.contracts, plan, corrections=changes)[0]["steps"]
+        self.assertEqual(steps[1]["target"]["name"], "Open ${other_title}")
+        self.assertEqual(steps[2], case["steps"][2])
+        self.assertEqual([c["reason"] for c in changes], ["record_owner"])
+        self.assertEqual(changes[0]["before"], case["steps"][1]["target"])
+        self.assertEqual(changes[0]["after"], steps[1]["target"])
+
+    def test_feedback_action_requires_a_unique_child_of_the_visible_status(self):
+        plan = self.plan()
+        other = {**self.contracts["ui_declarations"][1], "id": "UI-4", "container": "UI-3",
+                 "requirement_id": "OTHER"}
+        self.contracts["ui_declarations"].extend([
+            {"id": "UI-3", "role": "status", "label": "Deleted", "requirement_id": "OTHER"}, other])
+        plan["cases"][0]["steps"][3:] = [{"op": "click", "target": {"declaration": "UI-4"}}]
+        case = validate_plan(self.raw, self.contracts, plan)[0]
+        self.assertEqual(case["steps"][-1]["target"], {"declaration": "UI-2"})
+        self.assertEqual(case["ui_checks"], ["UI-1", "UI-2"])
+        self.contracts["ui_declarations"].append({**self.contracts["ui_declarations"][1], "id": "UI-5"})
+        case = validate_plan(self.raw, self.contracts, plan)[0]
+        self.assertEqual(case["steps"][-1]["target"], {"declaration": "UI-4"})
+
+    def test_impossible_exact_text_and_ambiguous_record_are_rejected(self):
+        for check, expected in [("contains_text", "1h 0m"), ("text", "Transfer waiting 1h"),
+                                ("not_contains_text", "waiting")]:
+            plan = self.plan()
+            plan["cases"][0]["steps"].append({"op": "expect", "target": {"text": "Transfer waiting"},
+                                              "check": check, "value": expected})
+            with self.subTest(check=check), self.assertRaisesRegex(ValueError, "contradicts"):
+                validate_plan(self.raw, self.contracts, plan)
+        plan = self.plan()
+        plan["cases"][0]["steps"].extend([
+            {"op": "expect", "target": {"role": "article"}, "check": "count", "value": 2},
+            {"op": "expect", "target": {"role": "article"}, "check": "contains_text", "value": "1h 0m"}])
+        with self.assertRaisesRegex(ValueError, "multi-match"):
+            validate_plan(self.raw, self.contracts, plan)
+        plan["cases"][0]["steps"][-1]["target"]["has"] = {"text": "D2001"}
+        validate_plan(self.raw, self.contracts, plan)
+        plan["cases"][0]["steps"][-1]["target"]["has"] = {"declaration": "UI-unknown"}
+        with self.assertRaisesRegex(ValueError, "Unknown UI"):
+            validate_plan(self.raw, self.contracts, plan)
+
+    def test_checked_assertion_requires_boolean(self):
+        plan = self.plan()
+        step = {"op": "expect", "target": {"role": "checkbox"}, "check": "checked", "value": False}
+        plan["cases"][0]["steps"].append(step)
+        validate_plan(self.raw, self.contracts, plan)
+        step["value"] = "false"
+        with self.assertRaises(ValueError):
+            validate_plan(self.raw, self.contracts, plan)
+
+    def test_review_is_bounded_and_does_not_trust_unsupported_quotes_or_modify_tests(self):
+        directory = self.root / "suite"
+        plan = {"cases": [{**self.plan()["cases"][0], "title": title} for title in "ABC"]}
+        compile_plan(self.input, directory, plan)
+        frozen = {path: path.read_bytes() for path in directory.iterdir()}
+        model = Mock()
+        model.generate.side_effect = [({"verdict": "TEST_CONFLICT", "reason": "bad", "quote": "bogus"}, {}),
+                                      RuntimeError("unavailable")]
+        review = FailureReview(model, directory, self.contracts)
+        deadline = monotonic() + 120
+        for title in "ABC":
+            evidence = {"kind": "ASSERTION_FAILURE", "cases": [{"title": "R / " + title, "status": "FAILED"}]}
+            self.assertIsNone(review.observe(evidence, deadline, 1, "FULL"))
+            review.observe({"kind": "ACCEPTANCE_PASSED"}, deadline, 2, "BATCH")
+            review.observe(evidence, deadline, 2, "FULL")
+            self.assertIsNone(review.observe(evidence, deadline, 3, "FULL"))
+        self.assertEqual(model.generate.call_count, 2)
+        self.assertEqual([event["verdict"] for event in review.history], ["UNCERTAIN"] * 2)
+        self.assertEqual(frozen, {path: path.read_bytes() for path in directory.iterdir()})
 
     def test_legacy_step_scope_is_preserved_as_target_scope(self):
         plan = self.plan()
@@ -257,7 +338,12 @@ description: '"Title character count"(role=status) shows the length of the enter
 ''', encoding="utf-8")
         plan = {"cases": [{"requirement_id": "R", "title": "Counter", "source": "requirements.yaml#/description",
             "steps": [{"op": "goto", "url": "/"},
+                      {"op": "expect", "target": {"role": "article", "has": {"text": "D2001"}},
+                       "check": "contains_text", "value": "1h 0m"},
                       {"op": "expect", "target": {"declaration": "UI-1"}, "check": "visible"},
+                      {"op": "expect", "target": {"role": "checkbox"}, "check": "checked", "value": False},
+                      {"op": "check", "target": {"role": "checkbox"}},
+                      {"op": "expect", "target": {"role": "checkbox"}, "check": "checked", "value": True},
                       {"op": "expect", "target": {"declaration": "UI-1"}, "check": "text", "value": "3"}]}]}
         directory = self.root / "counter-suite"
         compile_plan(self.input, directory, plan)
@@ -265,8 +351,12 @@ description: '"Title character count"(role=status) shows the length of the enter
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
                 self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.end_headers()
-                self.wfile.write(('<div role="status" aria-label="Title character count">' + current["value"] + '</div>').encode())
+                self.wfile.write(('<article><b>D2002</b>Transfer waiting 2h 0m</article>'
+                                  '<article><b>D2001</b>Transfer waiting 1h 0m</article>'
+                                  '<input type="checkbox"><div role="status" aria-label="Title character count">'
+                                  + current["value"] + '</div>').encode())
             def log_message(self, *_):
                 pass
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)

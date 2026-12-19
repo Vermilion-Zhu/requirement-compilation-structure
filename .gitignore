@@ -10,6 +10,7 @@ docs/
 !/scripts/analyze_log.py
 !/scripts/preflight.py
 !/scripts/evaluate_react.py
+!/scripts/summarize_batch_runs.py
 
 AGENTS.md
 .vscode/
@@ -19,3 +20,4 @@ AGENTS.md
 /input/
 /principle.md
 /assets/
+*.pptx

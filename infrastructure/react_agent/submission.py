@@ -1,5 +1,6 @@
 """Experimental public-input entry with automatic independent test compilation."""
 
+from collections import Counter
 import json
 from pathlib import Path
 from time import monotonic
@@ -7,9 +8,10 @@ import math
 from uuid import uuid4
 
 from infrastructure.react_agent.browser_tools import prepare_browser
+from infrastructure.react_agent.planning import plan_implementation, save_plan
 from infrastructure.react_agent.requirements import compile_requirements
 from infrastructure.react_agent.runner import ConversationModel, run
-from infrastructure.react_agent.test_plan import PLAN_INSTRUCTIONS, compile_plan, validate_plan
+from infrastructure.react_agent.test_plan import PLAN_INSTRUCTIONS, SemanticConflict, compile_plan, validate_plan
 from infrastructure.react_agent.verification import BrowserSuite
 from infrastructure.utils.files import save_json
 
@@ -32,7 +34,8 @@ def partition_contracts(contracts: dict, scenario_limit=12) -> list[dict]:
 
 def compile_application(requirements: Path, output: Path, *, playwright_cli: Path | None = None,
                         channel=None, time_budget=None, max_steps=None, test_model=None,
-                        implementation_model=None, install=True, checker=None) -> dict:
+                        implementation_model=None, install=True, checker=None,
+                        plan_batches=False, plan_model=None, scenario_limit=12) -> dict:
     """Include independent test generation and collection in the same run deadline."""
     requirements, output = requirements.resolve(), output.resolve()
     if (time_budget is not None and time_budget <= 0) or (max_steps is not None and max_steps < 1):
@@ -60,7 +63,7 @@ def compile_application(requirements: Path, output: Path, *, playwright_cli: Pat
         before = monotonic()
         batches = partition_contracts(contracts)
         test_deadline = deadline
-        report["test_generation"] = {"attempts": [], "batches": len(batches),
+        report["test_generation"] = {"attempts": [], "batches": len(batches), "semantic_conflicts": [],
             "model": {key: getattr(test_model, key, None) for key in ("name", "reasoning")}}
         plan = {"cases": [], "name_resolutions": {}}
         for index, batch in enumerate(batches, 1):
@@ -81,6 +84,9 @@ def compile_application(requirements: Path, output: Path, *, playwright_cli: Pat
                     break
                 except ValueError as error:
                     record["validation_error"] = str(error)
+                    if isinstance(error, SemanticConflict):
+                        report["test_generation"]["semantic_conflicts"].append(
+                            {"batch": index, "attempt": attempt, "error": str(error)})
                     if attempt == 2:
                         raise
                     messages.extend([{"role": "assistant", "content": json.dumps(proposal, ensure_ascii=False)},
@@ -92,6 +98,7 @@ def compile_application(requirements: Path, output: Path, *, playwright_cli: Pat
                     raise ValueError("Conflicting accessible-name evidence between test batches")
                 plan["name_resolutions"][uid] = resolution
         manifest = compile_plan(requirements, evidence / "tests", plan)
+        report["test_generation"]["semantic_corrections"] = manifest["semantic_corrections"]
         (evidence / "test-instructions.txt").write_text(PLAN_INSTRUCTIONS, encoding="utf-8")
         report["test_compiler"] = {key: value for key, value in manifest["compiler"].items() if key != "files"}
         suite = BrowserSuite(evidence / "tests", playwright_cli, channel=channel)
@@ -106,13 +113,34 @@ def compile_application(requirements: Path, output: Path, *, playwright_cli: Pat
         if monotonic() >= deadline:
             report["status"] = "TIME_LIMIT"
             return report
+        plan = None
+        if plan_batches:
+            if math.isfinite(deadline) and deadline <= monotonic():
+                report["status"] = "TIME_LIMIT"
+                return report
+            planning_timeout = min(180, deadline - monotonic()) if math.isfinite(deadline) else 180
+            plan_started = monotonic()
+            plan, planning_report = plan_implementation(contracts, suite.manifest,
+                model=plan_model or test_model, timeout=max(1, planning_timeout), scenario_limit=scenario_limit)
+            save_plan(output, plan)
+            report["plan"] = {**planning_report, "batches": plan["batches"], "source": plan["source"],
+                "warnings": plan.get("warnings", []), "elapsed_seconds": monotonic() - plan_started,
+                "obligation_count": len(plan["obligations"]),
+                "bindings": dict(Counter(item["binding"] for item in plan["obligations"])),
+                "obligations_with_cases": sum(item["case"] is not None for item in plan["obligations"])}
+            if math.isfinite(deadline) and deadline <= monotonic():
+                report["status"] = "TIME_LIMIT"
+                return report
         report["status"] = "IMPLEMENTING"
         save_json(report_path, report)
         application = run(requirements, output, model=implementation_model, acceptance=suite,
                           install=install, checker=checker, max_steps=max_steps,
-                          time_budget=deadline-monotonic() if math.isfinite(deadline) else None)
+                          time_budget=deadline-monotonic() if math.isfinite(deadline) else None,
+                          plan=plan, review_model=test_model if plan else None)
         report.update(status=application["status"], behavior_verified=application["behavior_verified"],
                       application_report=".arc/react-report.json")
+        if plan:
+            report["scheduling"] = application["scheduling"]
         return report
     except BaseException as error:
         report.update(status="INTERRUPTED" if isinstance(error, KeyboardInterrupt) else "FAILED", error=str(error))

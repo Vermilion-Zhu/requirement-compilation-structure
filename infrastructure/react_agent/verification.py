@@ -23,7 +23,7 @@ def summarize(report: dict, returncode: int) -> dict:
                 for test in tests)
             states = [result.get("status") for test in tests for result in test.get("results", [])]
             status = "PASSED" if executed else "FAILED"
-            if not states or all(state == "skipped" for state in states):
+            if not states or all(state in {"skipped", "interrupted"} for state in states):
                 status = "UNVERIFIED"
             cases.append({"title": spec.get("title"), "file": spec.get("file"), "status": status,
                 "passed": spec.get("ok", False) and executed,
@@ -86,23 +86,33 @@ class BrowserSuite:
 
     def for_application(self, root: Path):
         """Bind the application root without sharing mutable run state across checks."""
-        return lambda url, artifacts, timeout: self(url, artifacts, timeout, application_root=root.resolve())
+        return lambda url, artifacts, timeout, cases=None, **options: self(url, artifacts, timeout,
+            application_root=root.resolve(), cases=cases, **options)
 
     def collect(self, artifacts: Path, timeout: float = 30) -> dict:
         """Check executable case inventory against the compiler's evidence manifest."""
         return self("http://127.0.0.1:9", artifacts, timeout, collect_only=True)
 
-    def __call__(self, url: str, artifacts: Path, timeout: float, *, collect_only=False, application_root=None) -> dict:
+    def __call__(self, url: str, artifacts: Path, timeout: float, *, collect_only=False,
+                 application_root=None, cases: list[str] | None = None, run_all_cases=False) -> dict:
         artifacts = artifacts.resolve()
         if self.snapshot() != self.hashes:
             return {"passed": False, "kind": "TEST_SUITE_CHANGED", "error": "Frozen acceptance files changed"}
+        selection = None
+        if cases is not None:
+            selection = list(dict.fromkeys(str(title) for title in cases))
+            known = {item["title"] for item in (self.manifest or {}).get("cases", [])}
+            unknown = [title for title in selection if title not in known]
+            if unknown:
+                return {"passed": False, "kind": "TEST_SUITE_ERROR",
+                    "error": "Selected cases are not in the frozen suite: " + ", ".join(unknown)}
         artifacts.mkdir(parents=True, exist_ok=True)
         use = {"baseURL": url, "screenshot": "only-on-failure", "trace": "retain-on-failure", "actionTimeout": 10000}
         if self.channel:
             use["channel"] = self.channel
         config = {"testDir": str(self.directory), "testMatch": "*.spec.ts", "workers": 1,
                   "retries": 0, "fullyParallel": False, "timeout": self.test_timeout,
-                  "maxFailures": self.max_failures,
+                  "maxFailures": 0 if run_all_cases else self.max_failures,
                   "outputDir": str(artifacts / "artifacts"), "use": use}
         path = artifacts / "playwright.config.cjs"
         path.write_text("module.exports=" + json.dumps(config), encoding="utf-8")
@@ -114,6 +124,8 @@ class BrowserSuite:
             environment["ARC_TEST_APPLICATION_ROOT"] = str(application_root)
         try:
             command = ["node", str(self.cli), "test", "--config", str(path), "--reporter=json"]
+            if selection:
+                command.extend(["--grep", "(?:^| )(?:" + "|".join(map(re.escape, selection)) + ")$"])
             if collect_only:
                 command.append("--list")
             process = capture_process(command,
@@ -139,17 +151,28 @@ class BrowserSuite:
                 observed.add((observed_file.resolve(), case["title"]))
                 matches = [item for item in self.manifest["cases"] if item["title"] == case["title"] and
                            (self.directory / item["file"]).resolve() == observed_file.resolve()]
+                if len(matches) == 1:
+                    case["manifest_file"] = matches[0]["file"]
                 requirement_ids = [item["requirement_id"] for item in matches] or ["UNMAPPED"]
             for rid in requirement_ids:
                 requirements.setdefault(rid, []).append(case["status"])
         if self.manifest:
-            missing = [item for item in self.manifest["cases"] if
+            expected = self.manifest["cases"]
+            if selection is not None:
+                selected = set(selection)
+                expected = [item for item in expected if item["title"] in selected]
+            missing = [item for item in expected if
                        ((self.directory / item["file"]).resolve(), item["title"]) not in observed]
+            unexpected = sorted({title for _, title in observed} - set(selection)) if selection is not None else []
+            if unexpected:
+                result.update(passed=False, kind="TEST_SUITE_ERROR", unexpected_selected_cases=unexpected)
             if missing or "UNMAPPED" in requirements:
                 result.update(passed=False, kind="TEST_SUITE_ERROR", missing_case_claims=missing)
         result["requirements"] = {rid: {"status": "FAILED" if "FAILED" in states else
             "PASSED" if all(state == "PASSED" for state in states) else "UNVERIFIED", "cases": len(states)}
             for rid, states in requirements.items()}
+        if selection is not None:
+            result["selected_cases"] = selection
         if self.snapshot() != self.hashes:
             result.update(passed=False, kind="TEST_SUITE_CHANGED")
         result["source_hashes"] = self.hashes
