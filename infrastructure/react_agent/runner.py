@@ -1,6 +1,8 @@
 """Run with python -m infrastructure.react_agent.runner INPUT -o APPLICATION."""
 
 import argparse
+import copy
+import difflib
 import itertools
 import math
 from openai import APIConnectionError
@@ -15,20 +17,110 @@ from urllib.request import ProxyHandler, build_opener
 from uuid import uuid4
 from hashlib import sha256
 
-from infrastructure.react_agent.batch_control import BatchControl, POLICY
-from infrastructure.react_agent.obligations import (
-    INVALID_EVIDENCE, incoming_obligations, record_evidence, regression_cases,
+from infrastructure.react_agent.acceptance_schedule import (
+    AcceptanceSchedule, UI_LABEL_FIELDS, followup_rejection, shared_progress,
 )
-from infrastructure.react_agent.planning import batch_contract_context
 from infrastructure.react_agent.prompt import INSTRUCTIONS
 from infrastructure.react_agent.provenance import fingerprint as framework_fingerprint
-from infrastructure.react_agent.requirements import compile_requirements
-from infrastructure.react_agent.test_plan import FailureReview
+from infrastructure.react_agent.requirements import compile_requirements, repair_context
+from infrastructure.react_agent.spec_oracle import ORACLE_HARNESS, ORACLE_SCRATCH_FILES, write_oracle_harness
 from infrastructure.react_agent.tools import Workspace
+from infrastructure.react_agent.verification import BrowserSuite, assess_repair, compact_failed_case, verification_failure_key, verification_feedback
 from infrastructure.shared.models.text import TextModel, parse_json_object, reasoning_arguments
 from infrastructure.shared.project.initialize import initialize_project
-from infrastructure.utils.files import save_json
+from infrastructure.utils.files import save_json, save_text
+from infrastructure.utils.presentation.model_io import model_display
 from infrastructure.utils.processes import capture_process, npm_command, start_process, stop_process
+
+
+DIAGNOSTIC_ROUND_LIMIT = 5
+LOCATED_FAILURE_ROUND_LIMIT = 2
+FRONTEND_FIXTURE_EMAIL = re.compile(r"""['"`][^'"`\s]{1,64}@example\.(?:com|org|net)['"`]""", re.I)
+
+
+def build_contract_audit(output: Path, contracts: dict, manifest: dict | None, evidence: dict | None = None) -> dict:
+    """Surface uncovered requirements, unchecked UI declarations, DOM warnings, and fixture overrides."""
+    manifest = manifest if isinstance(manifest, dict) else {}
+    uncovered_reqs = sorted(manifest.get("uncovered_requirements") or [])
+    uncovered_scns = sorted(manifest.get("uncovered_scenarios") or [])[:16]
+    unchecked_ui = [
+        {"id": item["id"], "requirement_id": item["requirement_id"], "role": item["role"], "label": item["label"]}
+        for item in (manifest.get("unchecked_ui_declarations") or [])[:20]
+        if isinstance(item, dict) and all(k in item for k in ("id", "requirement_id", "role", "label"))
+    ]
+    hygiene_warnings = []
+    if isinstance(evidence, dict):
+        for case in evidence.get("cases", []):
+            for warning in case.get("dom_warnings", []) or ():
+                if warning not in hygiene_warnings:
+                    hygiene_warnings.append(warning)
+                    if len(hygiene_warnings) >= 8:
+                        break
+            if len(hygiene_warnings) >= 8:
+                break
+    frontend_src = output / "frontend/src"
+    if frontend_src.is_dir() and len(hygiene_warnings) < 8:
+        for path in sorted(frontend_src.rglob("*")):
+            if not path.is_file() or path.suffix not in {".tsx", ".ts", ".jsx", ".js"}:
+                continue
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if match := FRONTEND_FIXTURE_EMAIL.search(text):
+                rel = path.relative_to(output).as_posix()
+                hygiene_warnings.append(
+                    f"{rel}: hardcoded fixture literal {match.group(0)}; derive UI state generically from actual data."
+                )
+                if len(hygiene_warnings) >= 8:
+                    break
+    return {
+        "uncovered_requirements": uncovered_reqs,
+        "uncovered_scenarios": uncovered_scns,
+        "unchecked_ui_declarations": unchecked_ui,
+        "hygiene_warnings": hygiene_warnings,
+    }
+
+
+def touched_ui_labels(before_checkpoint: dict, after_checkpoint: dict, known_labels: set[str]) -> set[str]:
+    """Find declared labels in changed frontend lines and their surrounding context."""
+    hunks = []
+    for path in before_checkpoint.keys() | after_checkpoint.keys():
+        if path.suffix not in {".tsx", ".ts", ".jsx", ".js", ".html"} or "dist" in path.parts:
+            continue
+        before = before_checkpoint.get(path, (None, None))[1]
+        after = after_checkpoint.get(path, (None, None))[1]
+        if before == after:
+            continue
+        diff = difflib.unified_diff(
+            (before or b"").decode("utf-8", errors="replace").splitlines(),
+            (after or b"").decode("utf-8", errors="replace").splitlines(), n=6,
+        )
+        hunks.extend(line[1:] for line in itertools.islice(diff, 2, None) if not line.startswith("@@"))
+    hunk_text = "\n".join(hunks)
+    return {label for label in known_labels
+            if re.search(r"(?<![A-Za-z0-9_])" + re.escape(label) + r"(?![A-Za-z0-9_])", hunk_text)}
+
+
+def proxy_wrapped_connection_reset(error: Exception) -> bool:
+    """Identify transient upstream transport failures that the model proxy reports as HTTP 400."""
+    if getattr(error, "status_code", None) != 400:
+        return False
+    body = getattr(error, "body", None)
+    payload = body.get("error", body) if isinstance(body, dict) else None
+    if not isinstance(payload, dict) or payload.get("type") != "model_proxy_error":
+        return False
+    upstream = payload.get("upstream")
+    if not isinstance(upstream, dict) or upstream.get("code") != "proxy_error":
+        return False
+    message = upstream.get("message")
+    if not isinstance(message, str):
+        return False
+    normalized = message.casefold()
+    return any(marker in normalized for marker in (
+        "connection reset by peer", "stream error", "protocol_error", "broken pipe",
+        "unexpected eof", "connection closed", "timed out", "timeout",
+    ))
 
 
 def request_with_retries(request, timeout, events):
@@ -40,10 +132,13 @@ def request_with_retries(request, timeout, events):
         except Exception as error:
             cause = error
             transient = False
+            proxy_reset = False
             status = None
             while cause is not None:
                 status = getattr(cause, "status_code", None)
-                transient = isinstance(cause, APIConnectionError) or status in {408, 409, 429} or (isinstance(status, int) and status >= 500)
+                proxy_reset = proxy_wrapped_connection_reset(cause)
+                transient = (isinstance(cause, APIConnectionError) or status in {408, 409, 429}
+                             or (isinstance(status, int) and status >= 500) or proxy_reset)
                 if transient or cause.__cause__ is None:
                     break
                 cause = cause.__cause__
@@ -59,7 +154,8 @@ def request_with_retries(request, timeout, events):
             if delay >= timeout - (monotonic() - started):
                 raise
             events.append({"attempt": attempt + 1, "error_type": type(cause).__name__,
-                           "status_code": status, "backoff_seconds": delay})
+                           "status_code": status, "backoff_seconds": delay,
+                           **({"reason": "proxy_connection_reset"} if proxy_reset else {})})
             sleep(delay)
 
 
@@ -84,68 +180,35 @@ class ConversationModel(TextModel):
         return parse_json_object(response.choices[0].message.content), usage
 
 
-def _transition_cache(metrics):
-    """Count only the first reported request following each in-session batch transition."""
-    requests = [batch["first_request_usage"] for batch in metrics.values()
-                if batch.get("after_transition") and "first_request_usage" in batch]
-    measured = [usage for usage in requests if "cached_tokens" in usage
-                and 0 <= usage["cached_tokens"] <= usage["prompt_tokens"] and usage["prompt_tokens"] > 0]
-    prompt = sum(usage["prompt_tokens"] for usage in measured)
-    cached = sum(usage["cached_tokens"] for usage in measured)
-    return {"requests": len(requests), "missing_usage": len(requests) - len(measured),
-            "zero_hits": sum(usage["cached_tokens"] == 0 for usage in measured),
-            "prompt_tokens": prompt, "cached_tokens": cached, "uncached_tokens": prompt - cached,
-            "hit_rate": cached / prompt if prompt else None}
-
-
-def _run_acceptance(acceptance, url: str, artifacts: Path, timeout: float, cases=None, run_all_cases=False) -> dict:
-    """Call a suite with an optional case selection; plain callables keep the old signature."""
-    if cases is None:
-        if run_all_cases:
-            try:
-                return acceptance(url, artifacts, timeout, run_all_cases=True)
-            except TypeError as error:
-                if "unexpected keyword argument 'run_all_cases'" not in str(error):
-                    raise
-        return acceptance(url, artifacts, timeout)
-    if run_all_cases:
-        try:
-            return acceptance(url, artifacts, timeout, cases=cases, run_all_cases=True)
-        except TypeError as error:
-            if "unexpected keyword argument 'run_all_cases'" not in str(error):
-                raise
-    try:
-        return acceptance(url, artifacts, timeout, cases=cases)
-    except TypeError as error:
-        if "cases" not in str(error):
-            raise
-        return acceptance(url, artifacts, timeout)
-
-
-def startup_check(output: Path, timeout: float, *, acceptance=None, cases=None, run_all_cases=False,
-                  build_cache=None) -> dict:
+def startup_check(output: Path, timeout: float, *, acceptance=None, reuse_build=False, selection=None,
+                  exhaustive=False) -> dict:
     """Check the actual build and a temporary server, cleaning up its entire tree."""
     if not math.isfinite(timeout):
-        manifest = getattr(acceptance, "manifest", None) or {}
-        selected = manifest.get("cases", [])
-        if cases is not None:
-            chosen = set(cases)
-            selected = [case for case in selected if case.get("title") in chosen]
-        timeout = 360 + sum(30 + 2 * case.get("step_count", 0) for case in selected)
+        cases = getattr(acceptance, "manifest", None) or {}
+        selected = None if selection is None else set(selection)
+        timeout = 360 + sum(30 + 2 * case.get("step_count", 0) for case in cases.get("cases", [])
+                            if selected is None or case.get("selection_tag") in selected)
     started = monotonic()
     bind = getattr(acceptance, "for_application", None)
     if callable(bind):
-        acceptance = bind(output)
-    if build_cache:
-        build = build_cache.build(min(timeout, 300))
-    else:
-        build = capture_process([*npm_command(), "run", "build"], cwd=output, timeout=min(timeout, 300),
-                                env={"OPENAI_API_KEY": "", "VISUAL_API_KEY": "", "DEEPSEEK_API_KEY": ""})
-    if build["returncode"]:
-        return {"passed": False, "build": build["output"]}
+        options = {"selection": selection} if selection is not None else {}
+        if exhaustive:
+            options["exhaustive"] = True
+        acceptance = bind(output, **options)
+    if not reuse_build:
+        try:
+            build = capture_process([*npm_command(), "run", "build"], cwd=output, timeout=min(timeout, 300),
+                                    env={"OPENAI_API_KEY": "", "VISUAL_API_KEY": "", "DEEPSEEK_API_KEY": ""})
+        except subprocess.TimeoutExpired as error:
+            return {"passed": False, "stage": "build", "error": str(error)}
+        if build["returncode"]:
+            output_text = build["output"]
+            if isinstance(output_text, str) and len(output_text) > 8000:
+                output_text = output_text[:3000] + "\n…[truncated]…\n" + output_text[-4500:]
+            return {"passed": False, "stage": "build", "build": output_text}
     remaining = timeout - (monotonic() - started)
     if remaining <= 0:
-        return {"passed": False, "error": "Time budget exhausted after build"}
+        return {"passed": False, "stage": "budget", "error": "Time budget exhausted after build"}
     artifacts = output / ".arc" / "verification" / uuid4().hex[:12]
     artifacts.mkdir(parents=True)
     log = artifacts / "server.log"
@@ -163,44 +226,119 @@ def startup_check(output: Path, timeout: float, *, acceptance=None, cases=None, 
                 match = re.search(r"Application listening at http://127\.0\.0\.1:(\d+)", content)
                 if match:
                     url = f"http://127.0.0.1:{match[1]}"
-                    with opener.open(url + "/api/health", timeout=min(2, max(.1, deadline-monotonic()))) as response:
-                        healthy = response.status == 200 and json.load(response).get("status") == "ok"
-                    with opener.open(url + "/", timeout=min(2, max(.1, deadline-monotonic()))) as response:
-                        page = response.status == 200 and b"<html" in response.read().lower()
+                    try:
+                        with opener.open(url + "/api/health", timeout=min(2, max(.1, deadline-monotonic()))) as response:
+                            healthy = response.status == 200 and json.load(response).get("status") == "ok"
+                        with opener.open(url + "/", timeout=min(2, max(.1, deadline-monotonic()))) as response:
+                            page = response.status == 200 and b"<html" in response.read().lower()
+                    except (OSError, ValueError) as error:
+                        return {"passed": False, "stage": "startup", "error": str(error)}
                     result = {"passed": healthy and page, "build": True, "health": healthy, "page": page}
-                    if build_cache:
-                        result["build_reused"] = build.get("build_reused", False)
                     if result["passed"] and acceptance:
-                        result["acceptance"] = _run_acceptance(acceptance, url, artifacts,
-                            max(.1, timeout-(monotonic()-started)), cases=cases, run_all_cases=run_all_cases)
+                        result["acceptance"] = acceptance(url, artifacts, max(.1, timeout-(monotonic()-started)))
                         result["passed"] = result["acceptance"]["passed"]
                     return result
                 sleep(.1)
-            return {"passed": False, "error": log.read_text(encoding="utf-8", errors="replace")[-6000:]}
+            return {"passed": False, "stage": "startup", "error": log.read_text(encoding="utf-8", errors="replace")[-6000:]}
         finally:
             stop_process(process)
 
 
+def initialize_react_project(output: Path) -> list[str]:
+    created = initialize_project(output)
+    if "frontend/vite.config.ts" not in created:
+        return created
+    config = output / "frontend/vite.config.ts"
+    plugin = config.with_name("record_fields.ts")
+    plugin_source = Path(__file__).with_name(plugin.name)
+    if not plugin_source.is_file() or plugin.exists() or plugin.is_symlink():
+        return created
+    source = config.read_text(encoding="utf-8")
+    if source.count("plugins: [react()") != 1:
+        return created
+    save_text(plugin, plugin_source.read_text(encoding="utf-8"))
+    save_text(config, 'import { recordFields } from "./record_fields";\n'
+              + source.replace("plugins: [react()", "plugins: [recordFields, react()", 1))
+    return [*created, "frontend/record_fields.ts"]
+
+
 def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_budget=None,
-        install=True, checker=None, acceptance=None, resume=False, plan=None, review_model=None) -> dict:
+        install=True, checker=None, acceptance=None, resume=False, model_log=False, plan=None, review_model=None) -> dict:
     """Build in one conversation. Every failure remains an observation or explicit status."""
     if (max_steps is not None and max_steps < 1) or (time_budget is not None and time_budget <= 0):
         raise ValueError("max_steps and time_budget must be positive")
+    if plan is not None:
+        from infrastructure.react_agent.planned.runner import run as run_batches
+        with model_display("Planned Lite", detailed=model_log):
+            return run_batches(requirements, output, model=model, max_steps=max_steps, time_budget=time_budget,
+                install=install, checker=checker, acceptance=acceptance, resume=resume, plan=plan,
+                review_model=review_model)
     requirements, output = requirements.resolve(), output.resolve()
     if output == requirements or output.is_relative_to(requirements) or requirements.is_relative_to(output):
         raise ValueError("Input and output directories must be separate")
     raw, contracts = compile_requirements(requirements)
     requirements_count = len(contracts["implementation_ids"])
     scenarios_count = sum(len(c.get("scenarios", [])) for c in contracts["contracts"] if isinstance(c.get("scenarios"), list))
-    initial_steps = max(1, 2 * requirements_count + scenarios_count)
+    selectable = getattr(acceptance, "selectable_cases", None)
+    compiled_cases_count = len(selectable) if isinstance(selectable, (list, tuple)) else 0
+    effective_scenarios = max(
+        scenarios_count,
+        len(contracts.get("scenario_sources", ())),
+        compiled_cases_count,
+    )
+    initial_steps = max(1, 2 * requirements_count + effective_scenarios)
+    hard_step_limit = max_steps if max_steps is not None else initial_steps + (initial_steps + 1) // 2
     step_limit = max_steps if max_steps is not None else initial_steps
     progress_revision = 0
     progress_passed = 0
+    last_failure = None
+    repeated_verifications = 0
+    diagnostic_source = None
+    diagnostic_case = None
+    diagnostic_rounds = 0
+    verified_source = None
+    verified_cases = {}
+    verified_full_snapshot = None
+    contract_audit_done = False
+    contract_audit_active = False
+    contract_audit_started_step = 0
+    shared_history = []
+    followup_tags = []
+    trial = None
+    schedule = None
+    if checker is None and isinstance(acceptance, BrowserSuite) and acceptance.selectable_cases:
+        schedule = AcceptanceSchedule(acceptance.selectable_cases)
     manifest = getattr(acceptance, "manifest", None)
+    frozen_acceptance = {"available": acceptance is not None, "run_via": "verify"}
+    uncovered_requirements = set()
+    resolved_names = {}
     if isinstance(manifest, dict):
         fingerprint = "requirement_sha256" if manifest.get("requirement_sha256") else "source_sha256"
         if manifest.get(fingerprint) and manifest[fingerprint] != contracts[fingerprint]:
             raise ValueError("Acceptance suite was compiled for different requirements")
+        uncovered_requirements.update(manifest.get("uncovered_requirements") or [])
+        resolved_names = manifest.get("resolved_accessible_names", {})
+        uncovered = set(manifest.get("uncovered_scenarios") or [])
+        by_requirement = {}
+        for source, requirement_id in contracts["scenario_sources"].items():
+            if source in uncovered:
+                by_requirement.setdefault(requirement_id, []).append(source)
+        if by_requirement:
+            frozen_acceptance["uncovered_by_requirement"] = by_requirement
+        partial = manifest.get("partial_by_requirement")
+        if partial:
+            uncovered_requirements.update(partial)
+            frozen_acceptance["partial_by_requirement"] = partial
+            frozen_acceptance["partial_review"] = (
+                "Only some proposed tests compiled for these sources. Check every distinct outcome "
+                "against the original requirement while implementing it. A rejected test may be invalid.")
+    impact_declarations = [
+        {**item, "resolved_accessible_name": resolved_names[item["id"]]} if item["id"] in resolved_names else item
+        for item in contracts["ui_declarations"]
+    ]
+    known_labels = {label for item in impact_declarations if not item.get("template")
+                    for field in UI_LABEL_FIELDS if (label := item.get(field))}
+    declaration_index = {item["id"]: item for item in impact_declarations}
     session_path = output / ".arc/react-session.json"
     session = None
     if resume:
@@ -210,18 +348,36 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
             raise ValueError("Requirement source changed; start a new conversation for the new input")
     started = monotonic()
     deadline = started + time_budget if time_budget is not None else math.inf
-    initialize_project(output)
+    initialize_react_project(output)
     arc = output / ".arc"
     arc.mkdir(exist_ok=True)
     save_json(arc / "requirements.json", raw)
     save_json(arc / "requirement-contracts.json", contracts)
-    workspace = Workspace(output, requirements, reuse_builds=bool(plan))
+    workspace = Workspace(output, requirements)
+    build_snapshot = None
     image_cache = {}
     playwright_module = None
     if acceptance is not None and getattr(acceptance, "cli", None):
         driver = acceptance.cli.parents[2] / "playwright/index.mjs"
         if driver.is_file():
             playwright_module = driver.as_uri()
+    browser_executable = next((str(path) for path in (
+        Path("C:/Program Files/Google/Chrome/Application/chrome.exe"),
+        Path("C:/Program Files (x86)/Google/Chrome/Application/chrome.exe"),
+        Path(shutil.which("google-chrome") or "/usr/bin/chromium")) if path.is_file()), None)
+    scripts_dir_existed = (output / "scripts").exists()
+    created_scratch = []
+    oracle_harness_ready = None
+    if acceptance is not None and not (output / ORACLE_HARNESS).exists():
+        created_scratch = [rel for rel in ORACLE_SCRATCH_FILES if not (output / rel).exists()]
+        try:
+            oracle_harness_ready = write_oracle_harness(
+                output, playwright_module=playwright_module,
+                browser_executable=browser_executable, channel=getattr(acceptance, "channel", None),
+            )
+        except OSError:
+            created_scratch = []
+            oracle_harness_ready = None
     report = {"status": "RUNNING", "steps": 0, "model_seconds": 0., "tool_seconds": 0.,
               "usage": {}, "image_calls": 0, "behavior_verified": False}
     version = framework_fingerprint(INSTRUCTIONS)
@@ -230,86 +386,36 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
     report["framework"] = {key: value for key, value in version.items() if key != "files"}
     report["input"] = {key: contracts[key] for key in ("source_sha256", "requirement_sha256")}
     report["acceptance_source_hashes"] = getattr(acceptance, "hashes", None)
+    if schedule is not None:
+        previous = session["report"] if session else {}
+        if previous.get("acceptance_source_hashes") == report["acceptance_source_hashes"]:
+            schedule.history.update({tag: history for tag, history in previous.get("case_repairs", {}).items()
+                                     if tag in schedule.cases})
+        report.update(case_repairs=schedule.history, case_repair_limit=schedule.repair_limit)
     report["requirements"] = {rid: {"status": "UNVERIFIED"} for rid in contracts["implementation_ids"]}
-    batches = list((plan or {}).get("batches") or []) if plan else []
-    if plan and not batches:
-        raise ValueError("An implementation plan needs at least one batch")
-    batch_index = 0
-    batch_state = None
-    contract_payload = contracts
-    obligations = []
-    review = None
-    control = None
-    transition_requests = {}
-    sent_contracts = set()
-    if plan:
-        obligations = [{**item, "last_evidence": None} for item in plan.get("obligations", [])]
-        batch_state = {"source": plan.get("source", "unknown"), "current_index": 0,
-            "batches": [{key: batch.get(key) for key in ("id", "requirements", "tests", "goal", "depends_on")}
-                | {"status": "IN_PROGRESS" if index == 0 else "PENDING"}
-                for index, batch in enumerate(batches)]}
-        report["plan"] = batch_state
-        report["obligations"] = obligations
-        report["builds"] = workspace.build_stats
-        if review_model and acceptance is not None:
-            review = FailureReview(review_model, acceptance.directory, contracts)
-            report["test_reviews"] = review.history
-            report["review_limit"] = review.limit
-        report["batch_metrics"] = {batch["id"]: {"steps": 0, "model_seconds": 0., "tool_seconds": 0.,
-                                                "elapsed_seconds": 0., "usage": {}} for batch in batches}
-        report["transition_cache"] = _transition_cache(report["batch_metrics"])
-        report["batch_checks"] = []
-        report["regression_only_failures"] = 0
-        if session:
-            saved = session["report"].get("plan") or {}
-            if saved.get("batches") and [
-                (item["id"], item["requirements"], item.get("tests"), item.get("depends_on")) for item in saved["batches"]
-            ] == [(item["id"], item["requirements"], item.get("tests"), item.get("depends_on")) for item in batches]:
-                batch_index = min(max(0, int(saved["current_index"])), len(batches) - 1)
-                batch_state["current_index"] = batch_index
-                for item, prior in zip(batch_state["batches"], saved["batches"]):
-                    item.update({key: prior[key] for key in ("status", "blocked", "deferred", "entered",
-                        "blocked_by", "failure", "recovery", "recovered") if key in prior})
-                    if item["status"] == "PARTIAL":
-                        item["status"] = "PENDING"
-                    if item["status"] == "PASSED":
-                        item["entered"] = True
-                batch_state["batches"][batch_index]["status"] = "IN_PROGRESS"
-        control = BatchControl(report)
-        control.enter(0)
-        contract_payload = batch_contract_context(contracts, plan, batches[batch_index])
-        sent_contracts.update(item["id"] for item in contract_payload["contracts"])
-        save_json(arc / "implementation-plan.json", plan)
+    runtime_tools = {
+        "node": shutil.which("node"), "npm": shutil.which("npm"),
+        "playwright_module": playwright_module,
+        "browser_executable": browser_executable,
+        **({"oracle_harness": oracle_harness_ready} if oracle_harness_ready else {}),
+    }
     messages = [{"role": "user", "content": json.dumps({
-        "requirement_contracts": contract_payload, "application_root": str(output),
+        "requirement_contracts": contracts, "application_root": str(output),
         "input_root": "input/", "platform": sys.platform,
         "budget": {"max_steps": max_steps, "initial_steps": initial_steps, "seconds": time_budget},
-        "frozen_acceptance": {"available": acceptance is not None, "run_via": "verify"},
-        "runtime_tools": {"node": shutil.which("node"), "npm": shutil.which("npm"),
-            "playwright_module": playwright_module,
-            "browser_executable": next((str(path) for path in (
-                Path("C:/Program Files/Google/Chrome/Application/chrome.exe"),
-                Path("C:/Program Files (x86)/Google/Chrome/Application/chrome.exe"),
-                Path(shutil.which("google-chrome") or "/usr/bin/chromium")) if path.is_file()), None)},
+        "frozen_acceptance": frozen_acceptance,
+        "runtime_tools": runtime_tools,
         "files": [] if resume else sorted(p.relative_to(output).as_posix() for p in output.rglob("*")
                         if p.is_file() and not any(part in {"node_modules", ".arc", ".git", "dist"}
                                                  for part in p.relative_to(output).parts)),
-        "implementation_plan": {key: value for key, value in plan.items() if key != "obligations"} if plan else None,
-        "current_batch": batches[batch_index] if plan else None,
-        "incoming_obligations": incoming_obligations(obligations, batches[batch_index]["id"]) if plan else [],
-        "batch_instructions": ("Implement current_batch first. verify runs its mapped frozen cases and up to two "
-            "prerequisite regressions. Only the controller advances or defers batches. Follow the latest "
-            "transition, preserve obligations and leave frozen tests intact.") if plan else None,
     }, ensure_ascii=False)}]
     if session is not None:
         current_context = json.loads(messages[0]["content"])
-        resume_context = {"resume_context": current_context,
+        messages = [*session["messages"], {"role": "user", "content": json.dumps({
+            "resume_context": current_context,
             "instruction": "Continue from the saved observations. Inspect any partially applied action. "
-                "Use verify for the supplied independent acceptance and repair actual application failures."}
-        if plan:
-            resume_context["current_batch"] = batches[batch_index]
-            resume_context["requirement_context_updated"] = True
-        messages = [*session["messages"], {"role": "user", "content": json.dumps(resume_context, ensure_ascii=False)}]
+                "Use verify for the supplied independent acceptance and repair actual application failures.",
+        }, ensure_ascii=False)}]
         previous = session["report"]
         report["previous_runs"] = [*previous.get("previous_runs", []),
             {key: previous.get(key) for key in ("status", "steps", "elapsed_seconds", "usage", "framework")}]
@@ -317,56 +423,7 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
     if not resume:
         trajectory.write_text("", encoding="utf-8")
 
-    def next_batch_context(batch):
-        """Append only new source clauses. All previously sent messages stay byte-identical."""
-        context = batch_contract_context(contracts, plan, batch)
-        additions = [item for item in context["contracts"] if item["id"] not in sent_contracts]
-        sent_contracts.update(item["id"] for item in additions)
-        return {"current_batch": batch, "additional_contracts": additions,
-                "incoming_obligations": incoming_obligations(obligations, batch["id"])}
-
-    def apply_evidence(evidence, *, batch=None):
-        observed = evidence.get("requirements") or {}
-        targets = batch["requirements"] if batch else report["requirements"]
-        for rid in targets:
-            report["requirements"][rid] = observed.get(rid, {"status": "UNVERIFIED"})
-
-    def record_batch_check(batch, stage, result, *, before, step, application_sha256,
-                           selected=None, regressions=(), deferred=()):
-        evidence = result.get("acceptance", {})
-        if application_sha256 is not None:
-            if workspace.source_fingerprint() == application_sha256:
-                record_evidence(obligations, evidence, step=step, batch_id=batch["id"], stage=stage,
-                                application_sha256=application_sha256, selected=selected)
-            else:
-                result["application_changed_during_check"] = True
-                application_sha256 = None
-        observed = {case["title"]: case for case in evidence.get("cases", [])}
-        failures = []
-        for item in incoming_obligations(obligations, batch["id"]):
-            saved = item.get("last_evidence") or {}
-            if (item["case"] and item["case"]["title"] in regressions and saved.get("step") == step
-                    and saved.get("stage") == stage and saved.get("status") == "FAILED"):
-                failures.append({key: item[key] for key in ("id", "behavior", "provider_batch",
-                    "provider_requirement", "provider_source", "consumer_source", "case")})
-        if failures:
-            result["obligation_regressions"] = failures
-        regression_only = bool(failures and batch.get("tests") and all(
-            observed.get(title, {}).get("passed") is True for title in batch["tests"]))
-        report["regression_only_failures"] += regression_only
-        report["batch_checks"].append({"batch": batch["id"], "stage": stage, "step": step,
-            "passed": bool(result.get("passed")), "cases": len(selected) if selected is not None else len(observed),
-            "elapsed_seconds": monotonic() - before, "application_sha256": application_sha256,
-            "regression_cases": list(regressions), "deferred_regression_cases": list(deferred),
-            "regression_only_failure": regression_only, "result": result})
-        if review:
-            feedback = review.observe(evidence, deadline, step, stage)
-            if feedback:
-                result["test_review"] = feedback
-
     def save_session():
-        if control:
-            control.summary()
         save_json(session_path, {"source_sha256": contracts["source_sha256"],
             "requirement_sha256": contracts["requirement_sha256"], "messages": messages, "report": report})
 
@@ -374,57 +431,364 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
         with trajectory.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(event, ensure_ascii=False) + "\n")
 
-    def check_full(step, batch, fingerprint):
-        before = monotonic()
-        remaining = deadline - before
-        if remaining <= 0:
-            report["status"] = "TIME_LIMIT"
-            return {"passed": False, "error": "Time budget exhausted before full acceptance"}
-        full = checker(output, remaining) if checker else startup_check(output, remaining,
-            acceptance=acceptance, build_cache=workspace, run_all_cases=True)
-        report["checks"] = full
-        record_batch_check(batch, "FULL", full, before=before, step=step, application_sha256=fingerprint)
-        evidence = full.get("acceptance", {})
-        if evidence:
-            apply_evidence(evidence)
-        control.checked(report["batch_checks"][-1], None)
-        report["final_cases"] = {x["title"]: x["status"] for x in evidence.get("cases", [])}
-        if evidence.get("kind") in INVALID_EVIDENCE:
-            report["status"] = evidence["kind"]
-        elif full.get("passed"):
-            if evidence:
-                control.finalize(evidence)
-            else:
-                control.current["status"] = "PASSED"
-            report.update(status="ACCEPTANCE_PASSED" if evidence else "BUILD_AND_STARTUP_PASSED",
-                behavior_verified=bool(evidence) and all(x["status"] == "PASSED" for x in report["requirements"].values()))
-        elif control.failure and control.only_unresolved(control.failure["failed"]):
-            control.finalize(evidence)
-            report["status"] = "PARTIAL"
-        else:
-            control.current["status"] = "FINAL_CHECK_FAILED"
-        return full
+    def prepare_trial(repair, actions):
+        if not repair or not any(isinstance(action, dict) and action.get("tool") in {"write", "replace", "run"}
+                                 for action in actions):
+            return None
+        tag = repair["selection_tag"]
+        baseline = verified_cases.get(tag)
+        if baseline is None or verified_source is None or workspace.implementation_fingerprint() != verified_source:
+            return None
+        case, result = baseline
+        target = schedule.cases[tag]
+        location = case.get("plan_failure") or {}
+        step_number = (location.get("step") or {}).get("number")
+        if (case.get("status") != "FAILED" or location.get("source") != target["source"]
+                or not isinstance(step_number, int) or not 1 <= step_number <= target["step_count"]):
+            return None
+        passed_tags = [key for key, (item, _) in verified_cases.items() if item.get("status") == "PASSED"]
+        guards = schedule.repair_guards(tag, location["step"], passed_tags, contracts["ui_declarations"])
+        try:
+            checkpoint = workspace.repair_checkpoint()
+        except (OSError, ValueError) as error:
+            print(f"[REPAIR] Checkpoint unavailable: {error}", flush=True)
+            return None
+        return {"tag": tag, "guards": guards, "passed_tags": passed_tags, "baseline": result, "failure": location,
+                "source": verified_source, "checkpoint": checkpoint, "revision": workspace.revision}
 
-    def advance(step, reason=None, request=None):
-        nonlocal batch_index, batch_transition
-        batch = batches[batch_index]
-        fingerprint = workspace.source_fingerprint()
-        index = control.advance(step, fingerprint, reason, request)
-        if index is None:
-            return check_full(step, batch, fingerprint)
-        batch_index = index
-        next_batch = batches[index]
-        next_metrics = report["batch_metrics"][next_batch["id"]]
-        if not control.current.get("recovery"):
-            next_metrics["after_transition"] = True
-        transition_requests[step] = {"after_transition": True}
-        next_metrics.setdefault("transitions", []).append(transition_requests[step])
-        batch_transition = {"batch_deferred" if reason else "batch_completed": batch["id"],
-            **next_batch_context(next_batch),
-            "instruction": "Use this current_batch and its incoming_obligations now."}
-        if control.current.get("recovery"):
-            batch_transition.update(recovery=control.current["failure"], recovery_steps=POLICY["recovery_steps"])
-        return {"deferred": batch["id"], "reason": reason} if reason else None
+    def restore_trial():
+        if trial is None or trial.get("settled"):
+            return
+        try:
+            workspace.restore_repair(trial["checkpoint"])
+        except (OSError, ValueError, RuntimeError) as error:
+            report.update(status="REPAIR_RESTORE_FAILED", repair_restore_error=str(error))
+            raise
+        workspace.revision = trial["revision"]
+        trial["settled"] = True
+
+    def judge_trial(step, result):
+        decision = assess_repair(trial, result)
+        schedule.record_trial(trial["tag"], decision["outcome"])
+        current = workspace.repair_checkpoint()
+        changed = {}
+        for path in sorted(current.keys() | trial["checkpoint"].keys()):
+            old, new = trial["checkpoint"].get(path), current.get(path)
+            if old == new or "dist" in path.parts:
+                continue
+            changed[path.as_posix()] = {
+                key: sha256(entry[1]).hexdigest() if entry and entry[1] is not None else None
+                for key, entry in (("before_sha256", old), ("after_sha256", new))
+            }
+        event = {"step": step, "case": schedule.cases[trial["tag"]]["title"], "selection_tag": trial["tag"],
+                 "changed_files": changed, **decision}
+        if decision["outcome"] == "rolled_back":
+            restore_trial()
+        else:
+            trial["settled"] = True
+        report.setdefault("repair_trials", []).append(event)
+        record({"repair_trial": event})
+        print(f"[REPAIR] {decision['outcome']} | {event['case']}", flush=True)
+        return event
+
+    def remember_cases(evidence, result):
+        nonlocal verified_source
+        if evidence.get("kind") not in {"ACCEPTANCE_PASSED", "ASSERTION_FAILURE"}:
+            return
+        source = workspace.implementation_fingerprint()
+        if source != verified_source:
+            verified_source = source
+            verified_cases.clear()
+        for case in evidence.get("cases", []):
+            if case.get("selection_tag") in schedule.cases and case.get("status") in {"PASSED", "FAILED"}:
+                verified_cases[case["selection_tag"]] = (case, result)
+
+    def actions_with_verification(actions, observations, step, repair):
+        """Return to frozen evidence when the agent keeps probing after an assertion failure."""
+        nonlocal diagnostic_source, diagnostic_rounds
+        yield from ((action, False) for action in actions)
+        if contract_audit_active:
+            if audit_due(step):
+                yield {"tool": "verify", "summary": "Controller check at the contract audit budget"}, True
+            return
+        if (report["status"] != "RUNNING" or not observations
+                or any(obs["tool"] in {"verify", "finish"} and "passed" in obs["result"] for obs in observations)
+                or monotonic() >= deadline):
+            return
+        if trial is not None and workspace.implementation_fingerprint() != trial["source"]:
+            yield {"tool": "verify", "summary": "Controller check of repair changes"}, True
+            return
+        if repair and repair["round"] == repair["limit"]:
+            print(f"[VERIFY] Repair budget used for {repair['case']}; continuing frozen checks.", flush=True)
+            yield {"tool": "verify", "summary": "Controller check at the repair budget"}, True
+            return
+        if diagnostic_source is None:
+            return
+        current_source = workspace.implementation_fingerprint()
+        if current_source != diagnostic_source:
+            diagnostic_source, diagnostic_rounds = current_source, 0
+            return
+        diagnostic_rounds += 1
+        limit = LOCATED_FAILURE_ROUND_LIMIT if diagnostic_case else DIAGNOSTIC_ROUND_LIMIT
+        if diagnostic_rounds >= limit:
+            event = {"step": step, "diagnostic_rounds": diagnostic_rounds}
+            report.setdefault("automatic_verifications", []).append(event)
+            record({"automatic_verification": event})
+            print(f"[VERIFY] Controller rechecking after {diagnostic_rounds} rounds without implementation changes.",
+                  flush=True)
+            yield {"tool": "verify", "summary": "Controller recheck after diagnostics"}, True
+
+    def audit_due(step):
+        return step >= min(contract_audit_started_step + (2 if followup_tags else 3), hard_step_limit)
+
+    def replay_shared_state(step, evidence, build, audit_ready):
+        """Probe whether passing frozen cases still pass when one fresh database outlives each case."""
+        checks = report.get("shared_state_checks", [])
+        if len(checks) >= (3 if followup_tags else 2) or (not checks and not audit_ready):
+            return []
+        source = workspace.implementation_fingerprint()
+        if checks and (not checks[-1]["located_failures"] or not source or any(c["source"] == source for c in checks)):
+            return []
+        cases = evidence.get("cases", [])
+        passed_tags = list(dict.fromkeys(
+            case["selection_tag"] for case in cases
+            if case.get("status") == "PASSED" and case.get("selection_tag")
+        ))
+        if len(passed_tags) < 2:
+            return []
+        duration = evidence.get("stats", {}).get("duration", 0) / 1000
+        if not duration:
+            return []
+        reuse_build = bool(build and build[1] is not None)
+        timeout = min(420, max(75, 1.35 * duration + 15))
+        required_reserve = 240 if not checks else 5
+        if deadline - monotonic() < timeout + required_reserve:
+            report["shared_state_skip_reason"] = "Insufficient time for shared replay and the remaining audit"
+            return []
+        shared_selection = None if len(passed_tags) == len(cases) else passed_tags
+
+        def use_shared_server(url, artifacts, remaining):
+            return acceptance(url, artifacts, remaining, selection=shared_selection, exhaustive=True)
+
+        tick = monotonic()
+        try:
+            outcome = startup_check(output, timeout, acceptance=use_shared_server, reuse_build=reuse_build)
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+            outcome = {"passed": False, "stage": "tool", "error": str(error)}
+        extra = outcome.get("acceptance", {})
+        status = extra.get("kind") or outcome.get("stage", "VERIFICATION_ERROR")
+        passed_tag_set = set(passed_tags)
+        replayed = [case for case in extra.get("cases", []) if case.get("selection_tag") in passed_tag_set]
+        replay_passes = {case["selection_tag"] for case in replayed if case.get("status") == "PASSED"}
+        replay_failures = {case["selection_tag"] for case in replayed if case.get("status") == "FAILED"}
+        complete = (status in {"ACCEPTANCE_PASSED", "ASSERTION_FAILURE"}
+                    and len(replayed) == len(passed_tags)
+                    and replay_passes | replay_failures == passed_tag_set
+                    and (status == "ASSERTION_FAILURE") == bool(replay_failures))
+        failures = [case for case in extra.get("cases", []) if case.get("status") == "FAILED"
+                    and case.get("selection_tag") in passed_tag_set and case.get("plan_failure")]
+        if status != "ASSERTION_FAILURE":
+            failures = []
+        path = arc / "verification" / f"shared-{uuid4().hex[:12]}.json"
+        save_json(path, outcome)
+        entry = {"step": step, "source": source, "status": status, "located_failures": len(failures),
+                 "complete": complete, "failed_tags": sorted(replay_failures),
+                 "selected_passing": len(passed_tags), "build_reused": reuse_build, "seconds": monotonic() - tick,
+                 "report_path": path.relative_to(output).as_posix()}
+        shared_history.append(([case["selection_tag"] for case in replayed],
+                               {case["selection_tag"]: case for case in failures}))
+        report.setdefault("shared_state_checks", []).append(entry)
+        record({"shared_state_check": entry})
+        print(f"[VERIFY] Shared state | {status} | {len(failures)} previously passing cases failed", flush=True)
+        return [compact_failed_case(case) for case in failures[:4]]
+
+    def apply_acceptance_requirements(evidence):
+        for rid in report["requirements"]:
+            item = evidence.get("requirements", {}).get(rid, {"status": "UNVERIFIED"})
+            if rid in uncovered_requirements and item["status"] == "PASSED":
+                item = {**item, "status": "UNVERIFIED"}
+            report["requirements"][rid] = item
+
+    def audit_snapshot(result, status, verified, summary, stall=None):
+        try:
+            checkpoint = workspace.repair_checkpoint()
+        except (OSError, ValueError):
+            return None
+        passing = {c["selection_tag"] for c in result["acceptance"].get("cases", [])
+                   if c.get("status") == "PASSED" and c.get("selection_tag")}
+        return {"checkpoint": checkpoint, "passing_tags": passing, "status": status,
+                "behavior_verified": verified, "summary": summary,
+                "requirements": copy.deepcopy(report["requirements"]), "checks": result,
+                "verification_stall": stall}
+
+    def restore_audit_snapshot(outcome, *, preserve_status=False):
+        if workspace.repair_checkpoint() != verified_full_snapshot["checkpoint"]:
+            workspace.restore_repair(verified_full_snapshot["checkpoint"])
+            report["restored_verified_snapshot"] = True
+        for key in ("behavior_verified", "summary", "requirements", "checks", "verification_stall"):
+            if key == "verification_stall" and verified_full_snapshot.get(key) is None:
+                report.pop(key, None)
+            else:
+                report[key] = copy.deepcopy(verified_full_snapshot[key])
+        if not preserve_status:
+            report["status"] = verified_full_snapshot["status"]
+        report["contract_audit_outcome"] = outcome
+
+    def check_audit_candidate(step, remaining, summary):
+        nonlocal contract_audit_active, verified_full_snapshot, contract_audit_started_step, followup_tags
+        if workspace.repair_checkpoint() == verified_full_snapshot["checkpoint"]:
+            restore_audit_snapshot({"outcome": "unchanged"})
+            contract_audit_active = False
+            record({"contract_audit_outcome": report["contract_audit_outcome"]})
+            return report["checks"]
+        candidate = startup_check(output, remaining, acceptance=acceptance, exhaustive=True)
+        cand_ev = candidate.get("acceptance") or {}
+        cand_kind = cand_ev.get("kind")
+        statuses = {case.get("selection_tag"): case.get("status") for case in cand_ev.get("cases", [])}
+        passing = {tag for tag, st in statuses.items() if st == "PASSED"}
+        healthy = all(candidate.get(k) is True for k in ("build", "health", "page"))
+        settled = cand_kind in {"ACCEPTANCE_PASSED", "ASSERTION_FAILURE"}
+        complete_inventory = not any(statuses.get(tag) not in {"PASSED", "FAILED"} for tag in schedule.cases)
+        monotonic_ok = verified_full_snapshot["passing_tags"] <= passing
+        reason = ("All baseline passes preserved" if healthy and settled and complete_inventory and monotonic_ok
+                  else "Build, health, or page check failed" if not healthy
+                  else f"Acceptance did not settle: {cand_kind}" if not settled
+                  else "Frozen case inventory is incomplete" if not complete_inventory
+                  else "A previously passing frozen case regressed")
+        prior_shared = report.get("contract_audit", {}).get("shared_state_failures") or []
+        shared_ok = True
+        if healthy and settled and complete_inventory and monotonic_ok and prior_shared:
+            # The model sees up to four examples. Compare the full replay by case identity.
+            replay_shared_state(step, cand_ev, workspace.build_snapshot(), True)
+            shared_checks = report.get("shared_state_checks", [])
+            if shared_checks and shared_checks[-1]["status"] == "TEST_SUITE_CHANGED":
+                shared_ok = False
+                cand_kind = "TEST_SUITE_CHANGED"
+                reason = "Frozen acceptance files changed during shared check"
+            elif len(shared_checks) != (3 if followup_tags else 2) or not all(check["complete"] for check in shared_checks):
+                shared_ok = False
+                reason = "Shared-state comparison incomplete"
+            elif ((verified_full_snapshot["passing_tags"] - set(shared_checks[-2]["failed_tags"]))
+                  & set(shared_checks[-1]["failed_tags"])):
+                shared_ok = False
+                reason = "New shared-state failures"
+            elif followup_tags:
+                rejection = followup_rejection(*shared_history[-2:], followup_tags, shared_checks[-1]["failed_tags"])
+                if rejection:
+                    shared_ok, reason = False, rejection
+        ok = healthy and settled and complete_inventory and monotonic_ok and shared_ok
+        outcome = {"outcome": "committed" if ok else "rolled_back", "reason": reason,
+                   "passing_tags": sorted(passing)}
+        if ok:
+            apply_acceptance_requirements(cand_ev)
+            passed = cand_kind == "ACCEPTANCE_PASSED"
+            verified = passed and all(item["status"] == "PASSED" for item in report["requirements"].values())
+            status = ("ACCEPTANCE_PASSED" if verified else "PARTIAL_ACCEPTANCE_PASSED") if passed else "VERIFICATION_STALLED"
+            report.update(status=status, behavior_verified=verified, summary=summary, checks=candidate,
+                          contract_audit_outcome=outcome)
+            report.pop("verification_stall", None)
+            if status == "VERIFICATION_STALLED":
+                path = arc / "verification" / f"audit-stall-{uuid4().hex[:12]}.json"
+                save_json(path, candidate)
+                fb = verification_feedback(candidate, deferred_tags=schedule.deferred())
+                report["verification_stall"] = {
+                    "deferred_cases": [case["selection_tag"] for case in cand_ev.get("cases", [])
+                                       if case.get("status") == "FAILED"],
+                    "feedback": {**fb, "report_path": path.relative_to(output).as_posix()},
+                }
+        else:
+            infra_err = cand_kind in {"CHECK_ENVIRONMENT_ERROR", "TEST_SUITE_ERROR", "TEST_SUITE_CHANGED", "CHECK_TIMEOUT"}
+            if infra_err:
+                report["status"] = cand_kind
+            outcome["candidate_checks"] = candidate
+            restore_audit_snapshot(outcome, preserve_status=infra_err)
+        record({"contract_audit_outcome": report["contract_audit_outcome"]})
+        # A shared setup fix may expose a second common failure. Preserve the
+        # accepted candidate as the rollback point for one bounded follow-up.
+        if (ok and len(shared_history) == 2 and not followup_tags
+                and shared_history[0][0] == shared_history[1][0]
+                and step + 2 <= step_limit
+                and deadline - monotonic() >= 240 + shared_checks[-1]["seconds"] + cand_ev["stats"]["duration"] / 1000):
+            group = shared_progress(shared_history[0][1], shared_history[1][1])
+            if group:
+                saved = audit_snapshot(candidate, status, verified, summary, report.get("verification_stall"))
+                if saved is not None:
+                    verified_full_snapshot = saved
+                    followup_tags = group
+                    contract_audit_started_step = step
+                    finding = {"advanced_cases": len(group), "shared_state_failures": [
+                        compact_failed_case(shared_history[1][1][tag]) for tag in group[:2]]}
+                    report.update(status="RUNNING", behavior_verified=False, shared_followup=finding)
+                    record({"step": step, "shared_followup": finding})
+                    return {**candidate, "contract_audit": finding}
+        contract_audit_active = False
+        return report["checks"]
+
+    def scheduled_check(step, reuse, failed_case=None):
+        """Advance through green focused checks without asking the model to verify again."""
+        last_trial = None
+        while True:
+            checking_trial = (trial is not None and not trial.get("settled")
+                              and workspace.implementation_fingerprint() != trial["source"])
+            if checking_trial and not trial.get("impact_checked"):
+                trial["impact_checked"] = True
+                if known_labels:
+                    touched = touched_ui_labels(trial["checkpoint"], workspace.repair_checkpoint(), known_labels)
+                    key = schedule.impact_guard(trial["tag"], touched, trial["passed_tags"], impact_declarations)
+                    if key is not None and key not in trial["guards"]:
+                        trial["guards"] = [key, *trial["guards"][:1]]
+            mode, tags = (("targeted", [trial["tag"], *trial["guards"]]) if checking_trial else
+                          schedule.choose() if step < hard_step_limit else ("full", None))
+            replay = not checking_trial and mode == "targeted" and failed_case in tags
+            if replay:
+                tags = [failed_case]
+            failed_case = None
+            before = workspace.build_snapshot() if tags else None
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                return {"passed": False, "stage": "budget", "error": "Time budget exhausted before verification"}
+            exhaustive = mode == "full" and any(schedule.exhausted(tag) for tag in schedule.history)
+            # Let every selected branch contribute evidence before choosing the first repair.
+            options = {"exhaustive": True} if exhaustive or mode == "sample" else {}
+            result = startup_check(output, remaining, acceptance=acceptance, reuse_build=reuse, selection=tags, **options)
+            evidence = result.get("acceptance", {})
+            if checking_trial:
+                last_trial = judge_trial(step, result)
+            rejected = checking_trial and last_trial["outcome"] == "rolled_back"
+            schedule.observe(evidence, retain=not rejected, mode=mode)
+            selection = {"mode": mode, **evidence.get("selection", {}), "deferred": len(schedule.deferred())}
+            if exhaustive:
+                selection["exhaustive"] = True
+            result.update(verification_selection=selection, build_reused=reuse)
+            report["build_reuse_count"] = report.get("build_reuse_count", 0) + int(reuse)
+            event = {"step": step, **selection, "result": evidence.get("kind", result.get("stage")),
+                     "browser_seconds": evidence.get("stats", {}).get("duration", 0) / 1000,
+                     "build_reused": reuse}
+            if replay:
+                event["frozen_replay"] = tags[0]
+            report.setdefault("verification_schedule", []).append(event)
+            record({"verification": event})
+            replay_note = f" | frozen replay: {schedule.cases[tags[0]]['title']}" if replay else ""
+            print(f"[VERIFY] {mode} | {selection.get('executed', 0)}/{selection.get('selected', 0)} executed"
+                  f" | {selection['deferred']} deferred | {event['browser_seconds']:.1f}s browser{replay_note}", flush=True)
+            if rejected and evidence.get("kind") != "TEST_SUITE_CHANGED":
+                if schedule.exhausted(trial["tag"]):
+                    reuse = False
+                    continue
+                return {**trial["baseline"], "repair_trial": last_trial, "reused_repair_baseline": trial["tag"]}
+            if last_trial:
+                result["repair_trial"] = last_trial
+            if not rejected:
+                remember_cases(evidence, result)
+            failed_tags = [case.get("selection_tag") for case in evidence.get("cases", [])
+                           if case.get("status") == "FAILED"]
+            exhausted_failures = (evidence.get("kind") == "ASSERTION_FAILURE" and bool(failed_tags)
+                                  and all(tag in schedule.cases and schedule.exhausted(tag) for tag in failed_tags))
+            if mode == "full" or not evidence or (not result.get("passed") and not exhausted_failures):
+                return result
+            after = workspace.build_snapshot() if before else None
+            reuse = bool(after and before[0] == after[0] and after[1] is not None
+                         and (not reuse or after == before))
 
     try:
         if install:
@@ -436,88 +800,94 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
             messages.append({"role": "user", "content": json.dumps({"dependency_install": setup})})
         model = model or ConversationModel()
         report["model"] = {key: getattr(model, key, None) for key in ("name", "reasoning")}
-        batch_started = monotonic()
-        visit_base = 0.
+        report["absolute_max_steps"] = hard_step_limit
         for step in itertools.count(1):
+            if step > hard_step_limit:
+                break
             if step > step_limit:
                 passed = sum(item["status"] == "PASSED" for item in report["requirements"].values())
-                progress = (control.can_extend(step) if control else
-                            workspace.revision > progress_revision or passed > progress_passed)
-                if max_steps is not None or not progress:
+                if max_steps is not None or (workspace.revision <= progress_revision and passed <= progress_passed):
                     break
                 progress_revision, progress_passed = workspace.revision, passed
-                step_limit += initial_steps
-                if control:
-                    control.stats["extensions"].append({"step": step, "limit": step_limit,
-                                                        "last_progress": control.last_progress})
-                    control.last_progress = None
+                step_limit = min(step_limit + initial_steps, hard_step_limit)
                 record({"extended_steps": step_limit, "revision": progress_revision, "passed_requirements": passed})
             remaining = deadline - monotonic()
             if remaining <= 0:
                 break
             report["steps"] = step
-            metrics = report["batch_metrics"][batches[batch_index]["id"]] if plan else None
-            if metrics is not None:
-                metrics["steps"] += 1
             preflight = resume and step == 1
+            repair = (schedule.begin_repair()
+                      if schedule is not None and not preflight and not contract_audit_active else None)
+            request_messages = messages
+            if repair:
+                record({"step": step, "repair_attempt": repair})
+                payload = json.loads(messages[-1]["content"])
+                payload["repair_focus"] = repair
+                messages[-1] = {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}
+                tag = repair["selection_tag"]
+                verified = verified_cases.get(tag)
+                if verified and verified[0].get("status") == "FAILED":
+                    context = repair_context(raw, schedule.cases[tag], verified[0].get("plan_failure") or {},
+                                             declaration_index)
+                    if context:
+                        # Reuse the original history on the next call. Do not accumulate source excerpts.
+                        payload["repair_focus"] = {**repair, **context}
+                        request_messages = [*messages[:-1], {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]
+                print(f"[REPAIR] {repair['case']} | {repair['round']}/{repair['limit']}", flush=True)
             before = monotonic()
             try:
                 if preflight:
                     reply, usage = {"progress": "Controller checking resumed application", "actions": [{"tool": "verify"}]}, {}
                 else:
-                    reply, usage = model.generate(messages, remaining)
+                    with model_display(f"Implementation step {step}", detailed=model_log):
+                        reply, usage = model.generate(request_messages, remaining)
+            except (APIConnectionError, TimeoutError) as error:
+                if not (contract_audit_active and followup_tags):
+                    raise
+                restore_audit_snapshot({"outcome": "rolled_back", "reason": type(error).__name__})
+                contract_audit_active = False
+                record({"contract_audit_outcome": report["contract_audit_outcome"]})
+                break
             except ValueError as error:
                 messages.append({"role": "user", "content": json.dumps({"format_error": str(error)})})
                 record({"step": step, "format_error": str(error)})
-                continue
+                if contract_audit_active and audit_due(step):
+                    reply, usage = {"progress": "Controller checking at the contract audit budget",
+                                    "actions": [{"tool": "verify"}]}, {}
+                elif not repair or repair["round"] < repair["limit"]:
+                    continue
+                else:
+                    reply, usage = {"progress": "Controller checking after repair budget",
+                                    "actions": [{"tool": "verify"}]}, {}
             finally:
                 if not preflight:
-                    model_seconds = monotonic() - before
-                    report["model_seconds"] += model_seconds
-                    if metrics is not None:
-                        metrics["model_seconds"] += model_seconds
-                        metrics["elapsed_seconds"] = visit_base + monotonic() - batch_started
-            step_usage = {}
+                    report["model_seconds"] += monotonic() - before
             for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-                step_usage[key] = usage.get(key, 0)
+                report["usage"][key] = report["usage"].get(key, 0) + usage.get(key, 0)
             for parent, field in (("prompt_tokens_details", "cached_tokens"),
                                   ("completion_tokens_details", "reasoning_tokens")):
                 value = (usage.get(parent) or {}).get(field)
-                if field == "cached_tokens" and value is None:
-                    value = usage.get("prompt_cache_hit_tokens")
                 if isinstance(value, int):
-                    step_usage[field] = value
-            for key, value in step_usage.items():
-                report["usage"][key] = report["usage"].get(key, 0) + value
-                if metrics is not None:
-                    metrics["usage"][key] = metrics["usage"].get(key, 0) + value
-            if metrics is not None and not preflight:
-                metrics.setdefault("first_request_usage", step_usage)
-                transitions = metrics.get("transitions")
-                if transitions and "first_request_usage" not in transitions[-1]:
-                    transitions[-1].update(first_request_usage=step_usage, step=step)
-                    report["transition_cache"] = _transition_cache(transition_requests)
+                    report["usage"][field] = report["usage"].get(field, 0) + value
             messages.append({"role": "user" if preflight else "assistant", "content": json.dumps(reply, ensure_ascii=False)})
             record({"step": step, "origin": "controller" if preflight else "model", "reply": reply, "usage": usage})
             print(f"[REACT] {step}/{step_limit} | {monotonic()-started:.1f}s | {reply.get('progress', '')}", flush=True)
             actions = reply.get("actions")
-            empty = actions == []
-            if empty and (acceptance is not None or (control and control.failure)):
+            if actions == [] and acceptance is not None:
                 actions = [{"tool": "verify"}]
             if not isinstance(actions, list) or not actions or len(actions) > 20:
                 actions = [{"tool": "invalid"}]
             observations = []
-            batch_transition = None
-            checked = False
-
-            forced_check = {"tool": "verify"}
-            recovery_end = (control and control.current.get("recovery")
-                            and control.turns >= POLICY["recovery_steps"] - 1)
-            for action in [*actions, forced_check] if recovery_end else actions:
-                if action is forced_check and (batch_transition or checked or
-                        any(isinstance(o["result"], dict) and o["result"].get("unchanged_failure")
-                            for o in observations)):
-                    break
+            checks = [(index, action["tool"]) for index, action in enumerate(actions)
+                      if isinstance(action, dict) and action.get("tool") in ("verify", "finish")]
+            if checks and (len(checks) > 1 or checks[0][0] != len(actions) - 1
+                           or (checks[0][1] == "finish" and len(actions) != 1)):
+                observations.append({"tool": "invalid", "result": {
+                    "error": "Use verify once as the last action, or finish as the only action"}})
+                actions = []
+            if not contract_audit_active:
+                trial = prepare_trial(repair, actions)
+            for action, automatic in actions_with_verification(actions, observations, step, repair):
                 remaining = deadline-monotonic()
                 if remaining <= 0:
                     break
@@ -525,65 +895,90 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                 try:
                     if not isinstance(action, dict):
                         raise ValueError("Each action must be an object")
-                    if action.get("tool") == "defer_batch":
-                        if not control or len(actions) != 1:
-                            raise ValueError("defer_batch requires batch mode and must be the only action")
-                        error = control.request(action, workspace.source_fingerprint())
-                        if error:
-                            control.event(step, "DEFER_REJECTED", error=error)
-                            raise ValueError(error)
-                        result = advance(step, action["reason"], action)
-                    elif action.get("tool") in {"verify", "finish"}:
-                        if action is not forced_check and len(actions) != 1:
-                            raise ValueError("Verification must be the only action")
-                        batch = batches[batch_index] if plan else None
-                        application_sha256 = workspace.source_fingerprint() if batch else None
-                        regressions, deferred = [], []
-                        subset = None
-                        final_retry = control and control.current["status"] == "FINAL_CHECK_FAILED"
-                        if batch and not final_retry:
-                            if acceptance is not None and checker is None:
-                                regressions, deferred = regression_cases(
-                                    incoming_obligations(obligations, batch["id"]), application_sha256)
-                            subset = list(dict.fromkeys([*(batch.get("tests") or []), *regressions]))
-                        result = control.duplicate(step, application_sha256, subset) if control else None
-                        if (result and callable(getattr(type(acceptance), "snapshot", None))
-                                and acceptance.snapshot() != acceptance.hashes):
-                            result = {"passed": False, "error": "Frozen acceptance files changed"}
-                            report["status"] = "TEST_SUITE_CHANGED"
-                        remaining = deadline - monotonic()
-                        if result is not None:
-                            pass
-                        elif remaining <= 0:
-                            result = {"passed": False, "error": "Time budget exhausted before verification"}
-                        elif final_retry:
-                            result = check_full(step, batch, application_sha256)
-                            checked = True
+                    if action.get("tool") in {"verify", "finish"}:
+                        if not automatic and any("error" in obs["result"] or obs["result"].get("returncode", 0) != 0
+                                                 for obs in observations):
+                            raise ValueError("Skipped verification because a preceding action failed")
+                        if contract_audit_active:
+                            try:
+                                result = check_audit_candidate(step, remaining, action.get("summary", ""))
+                            except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+                                report.update(status="VERIFICATION_ERROR", error=str(error))
+                                raise
                         else:
-                            check_acceptance = acceptance if (not plan or subset) else None
-                            result = checker(output, remaining) if checker else startup_check(output, remaining,
-                                acceptance=check_acceptance, cases=subset, run_all_cases=bool(regressions),
-                                build_cache=workspace if plan else None)
-                            checked = True
+                            if checker:
+                                result = checker(output, remaining)
+                            else:
+                                reuse = build_snapshot is not None and workspace.build_snapshot() == build_snapshot
+                                build_snapshot = None
+                                remaining = deadline - monotonic()
+                                if remaining <= 0:
+                                    raise ValueError("Time budget exhausted before verification")
+                                if schedule is not None:
+                                    result = scheduled_check(step, reuse, diagnostic_case if automatic else None)
+                                else:
+                                    result = startup_check(output, remaining, acceptance=acceptance, reuse_build=reuse)
+                                    result["build_reused"] = reuse
+                                    report["build_reuse_count"] = report.get("build_reuse_count", 0) + int(reuse)
                             report["checks"] = result
                             evidence = result.get("acceptance", {})
+                            if schedule is not None:
+                                diagnostic_rounds = 0
+                                diagnostic_source = (workspace.implementation_fingerprint()
+                                                     if evidence.get("kind") == "ASSERTION_FAILURE" else None)
+                                diagnostic_case = next((
+                                    case["selection_tag"] for case in evidence.get("cases", [])
+                                    if case.get("status") == "FAILED" and case.get("selection_tag") in schedule.active()
+                                    and isinstance((case.get("plan_failure") or {}).get("step", {}).get("number"), int)
+                                ), None) if diagnostic_source is not None else None
                             if evidence:
-                                apply_evidence(evidence, batch=batch)
-                            if evidence.get("kind") in INVALID_EVIDENCE:
+                                apply_acceptance_requirements(evidence)
+                            if (evidence.get("kind") in {"CHECK_ENVIRONMENT_ERROR", "TEST_SUITE_ERROR", "TEST_SUITE_CHANGED"}
+                                    or (evidence.get("kind") == "CHECK_TIMEOUT"
+                                        and result.get("verification_selection", {}).get("exhaustive"))):
                                 report.update(status=evidence["kind"])
-                            if batch:
-                                record_batch_check(batch, "BATCH", result, before=before, step=step,
-                                    application_sha256=application_sha256, selected=subset,
-                                    regressions=regressions, deferred=deferred)
-                                control.checked(report["batch_checks"][-1], subset)
-                                if result.get("passed"):
-                                    result = advance(step) or result
-                            elif result.get("passed"):
+                            if result.get("passed") and result.get("verification_selection", {}).get("mode", "full") == "full":
                                 verified = bool(evidence) and all(item["status"] == "PASSED" for item in report["requirements"].values())
-                                report.update(status="ACCEPTANCE_PASSED" if evidence else "BUILD_AND_STARTUP_PASSED",
-                                              behavior_verified=verified)
-                        if result.get("passed"):
-                            report["summary"] = action.get("summary", "")
+                                status = "BUILD_AND_STARTUP_PASSED"
+                                if evidence:
+                                    status = "ACCEPTANCE_PASSED" if verified else "PARTIAL_ACCEPTANCE_PASSED"
+                                if schedule is not None and checker is None and evidence:
+                                    current_build = workspace.build_snapshot()
+                                    if current_build and current_build[1] is not None:
+                                        build_snapshot = current_build
+                                    verified_full_snapshot = audit_snapshot(
+                                        result, status, verified, action.get("summary", ""))
+                                    audit = build_contract_audit(output, contracts, manifest, evidence)
+                                    audit_budget_ok = (
+                                        (step + 2 <= hard_step_limit)
+                                        and (not math.isfinite(deadline) or (deadline - monotonic()) >= 240)
+                                    )
+                                    if verified_full_snapshot is not None:
+                                        shared_failures = replay_shared_state(
+                                            step, evidence, current_build, audit_budget_ok and not contract_audit_done)
+                                        shared_checks = report.get("shared_state_checks", [])
+                                        if shared_checks and shared_checks[-1]["status"] == "TEST_SUITE_CHANGED":
+                                            status, verified = "TEST_SUITE_CHANGED", False
+                                        if shared_failures:
+                                            audit["shared_state_failures"] = shared_failures
+                                    has_gaps = any(audit.get(key) for key in ("uncovered_requirements", "uncovered_scenarios",
+                                                                            "hygiene_warnings", "shared_state_failures"))
+                                    if (not contract_audit_done and verified_full_snapshot is not None
+                                            and status != "TEST_SUITE_CHANGED" and has_gaps and audit_budget_ok):
+                                        contract_audit_done = True
+                                        contract_audit_active = True
+                                        contract_audit_started_step = step
+                                        step_limit = min(hard_step_limit, max(step_limit, step + 4))
+                                        result["contract_audit"] = audit
+                                        report["contract_audit"] = audit
+                                        record({"step": step, "contract_audit": audit})
+                                        print("[AUDIT] Full frozen suite passed; running one contract completeness check.", flush=True)
+                                    else:
+                                        report.update(status=status, behavior_verified=verified,
+                                                      summary=action.get("summary", ""))
+                                else:
+                                    report.update(status=status,
+                                                  behavior_verified=verified, summary=action.get("summary", ""))
                     elif action.get("tool") == "image":
                         from infrastructure.shared.models.vision import VisualModel
                         image_path = workspace.path(action["path"])
@@ -596,58 +991,184 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
                                 visual.client = visual.client.with_options(timeout=min(allowance, 120), max_retries=0)
                                 return visual.analyze(image_path, max_attempts=1)
                             report["image_calls"] += 1
-                            result = request_with_retries(analyze, remaining, report.setdefault("transport_retries", []))
+                            with model_display(f"Visual analysis {image_path.name}", detailed=model_log):
+                                result = request_with_retries(analyze, remaining, report.setdefault("transport_retries", []))
                             image_cache[image_key] = result
                     else:
+                        before_build = None
+                        if action.get("tool") == "run":
+                            build_snapshot = None
+                            if action.get("argv") == ["npm", "run", "build"] and checker is None:
+                                before_build = workspace.build_snapshot()
+                                remaining = deadline - monotonic()
+                                if remaining <= 0:
+                                    raise ValueError("Time budget exhausted before build")
                         result = workspace.execute(action, timeout=remaining)
+                        if before_build and result.get("returncode") == 0:
+                            after_build = workspace.build_snapshot()
+                            if after_build and after_build[0] == before_build[0] and after_build[1] is not None:
+                                build_snapshot = after_build
                 except (ValueError, OSError, KeyError, TypeError, RuntimeError, subprocess.TimeoutExpired) as error:
                     result = {"error": str(error)}
-                tool_seconds = monotonic() - before
-                report["tool_seconds"] += tool_seconds
-                if metrics is not None:
-                    metrics["tool_seconds"] += tool_seconds
-                observations.append({"tool": action.get("tool") if isinstance(action, dict) else None, "result": result})
+                report["tool_seconds"] += monotonic()-before
+                observation = {"tool": action.get("tool") if isinstance(action, dict) else None, "result": result}
+                if automatic:
+                    diagnostic_rounds = 0
+                    observation["origin"] = "controller"
+                observations.append(observation)
                 if report["status"] != "RUNNING":
                     break
-            if control and not batch_transition and report["status"] == "RUNNING":
-                before = monotonic()
-                signal = control.tick(step, workspace.source_fingerprint() if control.failure else None, empty, checked)
-                if signal == "WARN":
-                    observations.append({"tool": "controller", "result": {"evidence": control.failure,
-                        "warning": "No change after six turns. Make a targeted repair or request defer_batch."}})
-                elif signal:
-                    if control.failure["stage"] == "FULL":
-                        control.finalize(report["checks"]["acceptance"])
-                        report["status"] = "PARTIAL"
-                        control.event(step, "FINAL_STALL", reason=signal)
-                    else:
-                        observations.append({"tool": "controller", "result": advance(step, signal)})
-                elif recovery_end and not control.failure:
-                    # A broken build or timeout must not masquerade as a deferrable test.
-                    report["status"] = "RECOVERY_FAILED"
-                    control.event(step, "RECOVERY_FAILED")
-                elapsed = monotonic() - before
-                report["tool_seconds"] += elapsed
-                metrics["tool_seconds"] += elapsed
+            if trial is not None and not trial.get("settled"):
+                if workspace.implementation_fingerprint() != trial["source"]:
+                    restore_trial()
+                trial = None
             record({"step": step, "observations": observations})
-            payload = {"observations": observations,
-                "remaining_steps": step_limit-step, "remaining_seconds": round(max(0, deadline-monotonic())) if math.isfinite(deadline) else None}
-            if batch_transition:
-                payload["batch_transition"] = batch_transition
-                report["plan"] = batch_state
-            elif plan and any(item["tool"] in {"verify", "finish"} for item in observations):
-                payload["incoming_obligations"] = incoming_obligations(obligations, batches[batch_index]["id"])
-                if control.failure:
-                    payload["failed_check"] = {key: control.failure[key] for key in ("step", "stage", "failed")}
-            if metrics is not None:
-                now = monotonic()
-                metrics["elapsed_seconds"] = visit_base + now - batch_started
-                if batch_transition:
-                    batch_started = now
-                    visit_base = report["batch_metrics"][batches[batch_index]["id"]]["elapsed_seconds"]
-            messages.append({"role": "user", "content": json.dumps(payload, ensure_ascii=False)})
-            save_session()
+            model_observations = []
+            for observation in observations:
+                if observation["tool"] in {"verify", "finish"}:
+                    result = observation["result"]
+                    path = arc / "verification" / f"feedback-{uuid4().hex[:12]}.json"
+                    save_json(path, result)
+                    projection = result if "passed" in result else {**result, "passed": False, "stage": "tool"}
+                    deferred = schedule.deferred() if schedule is not None else ()
+                    feedback = verification_feedback(projection, deferred_tags=deferred)
+                    # After restoring a patch, repeat only the target's baseline evidence.
+                    # A fresh check may report other cases even when it follows a rollback.
+                    model_feedback = feedback
+                    if baseline_tag := result.get("reused_repair_baseline"):
+                        model_feedback = verification_feedback(projection, only_failed_tag=baseline_tag)
+                    if contract_audit := result.get("contract_audit"):
+                        model_feedback = {
+                            **model_feedback,
+                            "passed": False,
+                            "status": "CONTRACT_AUDIT_REQUIRED",
+                            "contract_audit": contract_audit,
+                            "instruction": (
+                                "Multiple shared cases now reach the same later failure. Check prior records, "
+                                "identity and required transitions against the source. Preserve valid restrictions "
+                                "and existing records. Repair only a confirmed application defect, then verify. "
+                                "If the test assumes empty state, finish without edits."
+                                if contract_audit.get("advanced_cases") else
+                                "Frozen self-tests passed. Before finishing, audit your implementation against "
+                                "requirement_contracts: complete any uncovered_requirements, verify "
+                                "unchecked_ui_declarations (role, accessible name, and container ownership), "
+                                "resolve any hygiene_warnings, and confirm stateful workflows, validation alerts, "
+                                "and reload persistence. Then call verify once to finalize."
+                                + (" Shared-state findings use the same cases with prior-case data retained. "
+                                   "Check whether each scenario permits that starting state, and repair confirmed "
+                                   "application failures without changing the frozen tests. Keep existing persisted "
+                                   "records visible when a validation or permission error is shown; never hide prior "
+                                   "collection items to satisfy a negative check."
+                                   if contract_audit.get("shared_state_failures") else "")
+                            ),
+                        }
+                    observation = {**observation, "result": model_feedback}
+                    failure = verification_failure_key(feedback) if schedule is None else None
+                    if (report["status"] == "RUNNING" and not contract_audit_active
+                            and schedule is not None and deferred and not schedule.active()
+                            and result.get("verification_selection", {}).get("exhaustive")
+                            and feedback.get("status") == "ASSERTION_FAILURE"):
+                        stall_payload = {
+                            "deferred_cases": deferred,
+                            "feedback": {**feedback, "report_path": path.relative_to(output).as_posix()},
+                        }
+                        evidence = result.get("acceptance", {})
+                        audit_budget_ok = (
+                            checker is None
+                            and (step + 2 <= hard_step_limit)
+                            and (not math.isfinite(deadline) or (deadline - monotonic()) >= 240)
+                        )
+                        if not contract_audit_done and audit_budget_ok:
+                            verified_full_snapshot = audit_snapshot(
+                                result, "VERIFICATION_STALLED", False, observation.get("summary", ""), stall_payload)
+                            if verified_full_snapshot is not None:
+                                shared_failures = replay_shared_state(
+                                    step, evidence, workspace.build_snapshot(), True)
+                                shared_checks = report.get("shared_state_checks", [])
+                                if shared_checks and shared_checks[-1]["status"] == "TEST_SUITE_CHANGED":
+                                    report.update(status="TEST_SUITE_CHANGED", behavior_verified=False)
+                                else:
+                                    audit = build_contract_audit(output, contracts, manifest, evidence)
+                                    deferred_summaries = []
+                                    deferred_set = set(deferred)
+                                    for case in evidence.get("cases", []):
+                                        if case.get("selection_tag") not in deferred_set:
+                                            continue
+                                        case_failure = case.get("plan_failure") or {}
+                                        step_info = case_failure.get("step")
+                                        errors = case.get("errors") or []
+                                        msg = (case.get("headline") or case_failure.get("headline")
+                                               or (errors[0].get("message", "") if errors else ""))
+                                        headline = re.sub(r"\x1b\[[0-9;]*m", "", msg).strip().partition("\n")[0]
+                                        deferred_summaries.append({
+                                            "title": case.get("title"),
+                                            "requirement_ids": case.get("requirement_ids", []),
+                                            "step": step_info.get("number") if isinstance(step_info, dict) else step_info,
+                                            "headline": headline[:350],
+                                        })
+                                        if len(deferred_summaries) >= 8:
+                                            break
+                                    if shared_failures:
+                                        audit["shared_state_failures"] = shared_failures
+                                    has_gaps = any(audit.get(key) for key in (
+                                        "uncovered_requirements",
+                                        "uncovered_scenarios",
+                                        "hygiene_warnings",
+                                        "shared_state_failures",
+                                    ))
+                                    contract_audit_done = True
+                                    if has_gaps:
+                                        if deferred_summaries:
+                                            audit["deferred_cases"] = deferred_summaries
+                                        contract_audit_active = True
+                                        contract_audit_started_step = step
+                                        step_limit = min(hard_step_limit, max(step_limit, step + 4))
+                                        report["contract_audit"] = audit
+                                        record({"step": step, "contract_audit": audit})
+                                        observation["result"] = {
+                                            **model_feedback,
+                                            "passed": False,
+                                            "status": "CONTRACT_AUDIT_REQUIRED",
+                                            "contract_audit": audit,
+                                            "instruction": (
+                                                "Frozen checks stalled with passing baseline cases preserved. Audit "
+                                                "contract_audit (shared_state_failures, deferred_cases, uncovered_requirements, "
+                                                "hygiene_warnings) against requirement_contracts, repair without regressing "
+                                                "passing cases, and call verify once. Keep existing persisted records visible "
+                                                "when a validation or permission error is shown; never hide prior collection "
+                                                "items to satisfy a negative check."
+                                            ),
+                                        }
+                                        print("[AUDIT] Verification stalled; running settled contract & shared-state audit.", flush=True)
+                                    else:
+                                        verified_full_snapshot = None
+                        if report["status"] == "RUNNING" and not contract_audit_active:
+                            report.update(status="VERIFICATION_STALLED", verification_stall=stall_payload)
+                            record({"step": step, "verification_stall": report["verification_stall"]})
+                            print("[REACT] Frozen acceptance still fails for cases with no remaining repair rounds.", flush=True)
+                    elif schedule is None and failure is not None and all(
+                            result.get(key) is True for key in ("build", "health", "page")):
+                        current_failure = (workspace.revision, failure)
+                        repeated_verifications = repeated_verifications + 1 if current_failure == last_failure else 1
+                        last_failure = current_failure
+                        if repeated_verifications >= 3:
+                            report.update(status="VERIFICATION_STALLED",
+                                verification_stall={"consecutive_checks": repeated_verifications,
+                                                    "workspace_revision": workspace.revision,
+                                                    "feedback": {**feedback, "report_path": path.relative_to(output).as_posix()}})
+                            record({"step": step, "verification_stall": report["verification_stall"]})
+                            print("[REACT] Stopping after three identical acceptance failures on an unchanged application.", flush=True)
+                    else:
+                        last_failure, repeated_verifications = None, 0
+                elif observation["tool"] == "run":
+                    # A command can modify application files outside the tracked write tools.
+                    last_failure, repeated_verifications = None, 0
+                model_observations.append(observation)
+            messages.append({"role": "user", "content": json.dumps({"observations": model_observations,
+                "remaining_steps": step_limit-step, "remaining_seconds": round(max(0, deadline-monotonic())) if math.isfinite(deadline) else None},
+                ensure_ascii=False)})
             save_json(arc / "react-report.json", report)
+            save_session()
             if report["status"] != "RUNNING":
                 break
         if report["status"] == "RUNNING":
@@ -656,14 +1177,44 @@ def run(requirements: Path, output: Path, *, model=None, max_steps=None, time_bu
         report.update(status="INTERRUPTED" if isinstance(error, KeyboardInterrupt) else "FAILED", error=str(error))
         raise
     finally:
+        if trial is not None and not trial.get("settled") and workspace.implementation_fingerprint() != trial["source"]:
+            try:
+                restore_trial()
+            except (OSError, ValueError, RuntimeError):
+                pass
+        if (contract_audit_active and verified_full_snapshot is not None
+                and report["status"] not in {"ACCEPTANCE_PASSED", "PARTIAL_ACCEPTANCE_PASSED"}):
+            audit_status = report["status"]
+            report["contract_audit_stop_status"] = audit_status
+            try:
+                restore_audit_snapshot(
+                    {"outcome": "rolled_back", "reason": audit_status},
+                    preserve_status=audit_status not in {"TIME_LIMIT", "STEP_LIMIT", "VERIFICATION_STALLED"},
+                )
+            except (OSError, ValueError, RuntimeError) as restore_error:
+                report["verified_snapshot_restore_error"] = str(restore_error)
+        for relative in created_scratch:
+            scratch_path = output / relative
+            try:
+                if not scratch_path.is_symlink() and scratch_path.is_file():
+                    scratch_path.unlink()
+            except OSError:
+                pass
+        if created_scratch and not scripts_dir_existed:
+            scripts_dir = output / "scripts"
+            try:
+                if scripts_dir.is_dir() and not any(scripts_dir.iterdir()):
+                    scripts_dir.rmdir()
+            except OSError:
+                pass
         events = getattr(model, "transport_events", None)
         if isinstance(events, list):
             report["transport_retries"] = [*report.get("transport_retries", []), *events]
         report["elapsed_seconds"] = monotonic()-started
         report["total_elapsed_seconds"] = report["elapsed_seconds"] + sum(
             item.get("elapsed_seconds", 0) or 0 for item in report.get("previous_runs", []))
-        save_session()
         save_json(arc / "react-report.json", report)
+        save_session()
     return report
 
 
@@ -678,17 +1229,18 @@ def main():
     parser.add_argument("--acceptance-dir", type=Path)
     parser.add_argument("--playwright-cli", type=Path)
     parser.add_argument("--browser-channel")
+    parser.add_argument("--model-log", action="store_true", help="Show detailed model input/output previews")
     args = parser.parse_args()
     acceptance = None
     if args.acceptance_dir:
-        from infrastructure.react_agent.verification import BrowserSuite
         if not args.playwright_cli:
             parser.error("--acceptance-dir requires --playwright-cli")
         if args.acceptance_dir.resolve().is_relative_to(args.output_dir.resolve()):
             parser.error("Acceptance sources must be outside the application")
         acceptance = BrowserSuite(args.acceptance_dir, args.playwright_cli, channel=args.browser_channel)
     report = run(args.requirements, args.output_dir, max_steps=args.max_steps,
-                 time_budget=args.time_budget, install=not args.skip_install, acceptance=acceptance, resume=args.resume)
+                 time_budget=args.time_budget, install=not args.skip_install, acceptance=acceptance, resume=args.resume,
+                 model_log=args.model_log)
     print(json.dumps(report, ensure_ascii=False, indent=2))
     raise SystemExit(0 if report["status"] in {"BUILD_AND_STARTUP_PASSED", "ACCEPTANCE_PASSED"} else 1)
 

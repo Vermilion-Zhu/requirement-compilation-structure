@@ -120,7 +120,7 @@ def main(argv: list[str] | None = None) -> None:
                 playwright_cli=Path(cli) if cli else None, channel=os.environ.get("REACT_BROWSER_CHANNEL") or None,
                 time_budget=float(os.environ["REACT_TIME_BUDGET"]) if os.environ.get("REACT_TIME_BUDGET") else None,
                 max_steps=int(os.environ["REACT_MAX_STEPS"]) if os.environ.get("REACT_MAX_STEPS") else None,
-                plan_batches=args.plan_batches)
+                plan_batches=args.plan_batches, model_log=args.model_log)
         except KeyboardInterrupt:
             raise SystemExit(130)
         except Exception as error:

@@ -26,6 +26,9 @@ DURATION = re.compile(r"Completed in ([0-9.]+)s")
 CHECK = re.compile(r"\[CHECK\] (.+?) \| ([0-9.]+) s \| exit (\d+)")
 MODEL_MARKER = re.compile(r"\[MODEL OUTPUT\]")
 MODEL_CALL = re.compile(r"\[MODEL CALL\]|^--- \[MODEL INPUT\]")
+LITE_USAGE = re.compile(r"\[MODEL DONE\] ([^|]+?) \| call [^|]+ \| ([0-9.]+)s \| input ([\d,]+)"
+                        r" \| cached input ([\d,]+) \| output ([\d,]+)")
+LITE_VERIFY = re.compile(r"\[VERIFY\] (\w+) \| (\d+)/(\d+) executed \| (\d+) deferred \| ([0-9.]+)s browser")
 EDIT_ROUND = re.compile(r"Edit round (\d+)/(\d+)")
 INPUT_TOKENS = re.compile(r"Input\s+.{0,14}?([\d,]+)")
 OUTPUT_TOKENS = re.compile(r"Output\s+.{0,14}?([\d,]+)")
@@ -85,8 +88,24 @@ def analyze_text(text: str, top: int = 10) -> dict:
     stage_seconds = defaultdict(float)
     stage_models = defaultdict(float)
     current_stage = None
+    lite_usage = defaultdict(Counter)
+    lite_checks = defaultdict(Counter)
 
     for index, line in enumerate(lines):
+        if match := LITE_USAGE.search(line):
+            label, seconds, input_tokens, cached, output_tokens = match.groups()
+            phase = next((phase for phase in ("Test batch", "Implementation step", "Visual analysis")
+                          if label.startswith(phase)), "Other")
+            lite_usage[phase].update(calls=1, seconds=float(seconds), input_tokens=_number(input_tokens),
+                cached_tokens=_number(cached), output_tokens=_number(output_tokens),
+                total_tokens=_number(input_tokens) + _number(output_tokens))
+            continue
+        if match := LITE_VERIFY.search(line):
+            mode, executed, selected, deferred, seconds = match.groups()
+            counters = lite_checks[mode]
+            counters.update(calls=1, executed=int(executed), selected=int(selected), browser_seconds=float(seconds))
+            counters["peak_deferred"] = max(counters["peak_deferred"], int(deferred))
+            continue
         start = STAGE_START.search(line)
         if start:
             current_stage = start.group(1)
@@ -190,6 +209,9 @@ def analyze_text(text: str, top: int = 10) -> dict:
             "output_tokens": sum(_number(m.group(1)) for line in lines if (m := OUTPUT_TOKENS.search(line))),
             "cached_tokens": sum(_number(m.group(1)) for line in lines if (m := CACHED_TOKENS.search(line))),
         },
+        "lite": {"model": {phase: dict(stats) for phase, stats in lite_usage.items()},
+                 "total_tokens": sum(stats["total_tokens"] for stats in lite_usage.values()),
+                 "verification": {mode: dict(stats) for mode, stats in lite_checks.items()}},
         "edits": {
             "applied_rounds": len(rounds),
             "max_round": max((number for number, _ in rounds), default=0),
@@ -238,6 +260,14 @@ def render(report: dict) -> str:
         f"input={model['input_tokens']}, cached={model['cached_tokens']}, output={model['output_tokens']}")
     if model["per_stage"]:
         out.append("  per stage: " + ", ".join(f"{stage}:{seconds:.0f}s" for stage, seconds in model["per_stage"].items()))
+    lite = report["lite"]
+    if lite["model"]:
+        out.append(f"Lite model: {lite['total_tokens']:,} total tokens")
+        for phase, stats in lite["model"].items():
+            out.append(f"  {phase}: {stats['calls']} calls, {stats['total_tokens']:,} tokens")
+    for mode, stats in lite["verification"].items():
+        out.append(f"  {mode}: {stats['calls']} checks, {stats['executed']}/{stats['selected']} cases executed, "
+                   f"peak deferred {stats['peak_deferred']}, {stats['browser_seconds']:.1f}s browser")
     edits = report["edits"]
     out.append("")
     out.append(f"edit rounds: {edits['applied_rounds']} applied (max round {edits['max_round']}, "

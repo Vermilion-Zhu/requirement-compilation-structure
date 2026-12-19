@@ -1,5 +1,7 @@
 # Lightweight application-builder experiment
 
+> **Archived baseline note (2026-12-17)**: This file preserves the initial 2026-11-14 prototype study and baseline comparison. For the current `Lite 15d` (`0.1.0a15.post3`) architecture, verified 8-task Competition results (`568/715`), and engineering handoff, see [README.md](README.md), [CHANGELOG.md](CHANGELOG.md), and [REACT_HANDOFF.md](REACT_HANDOFF.md).
+
 Research checked on 2026-11-14. The experiment lives on `experiment/react-lite`.
 Run it from the existing repository with its current Python dependencies.
 

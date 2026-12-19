@@ -92,6 +92,21 @@ class LogAnalysis(unittest.TestCase):
         self.assertEqual(empty["checks"]["count"], 0)
         self.assertIn("stages: 0 total", render(empty))
 
+    def test_lite_sums_input_and_output_and_counts_scoped_verification(self):
+        report = analyze_text(
+            "[MODEL DONE] Test batch 1/2 attempt 1 | call 213dc1 | 12.20s | input 1,000 | cached input 500 | output 100\n"
+            "[MODEL DONE] Implementation step 8 | call 7dc1 | 7.11s | input 2,000 | cached input 1,024 | output 200\n"
+            "[VERIFY] targeted | 2/3 executed | 1 deferred | 7.1s browser\n"
+            "[VERIFY] targeted | 1/1 executed | 0 deferred | 0.8s browser\n")
+        lite = report["lite"]
+        self.assertEqual(lite["total_tokens"], 3300)
+        self.assertEqual(lite["model"]["Implementation step"]["cached_tokens"], 1024)
+        self.assertEqual(lite["verification"]["targeted"]["calls"], 2)
+        self.assertEqual(lite["verification"]["targeted"]["executed"], 3)
+        self.assertEqual(lite["verification"]["targeted"]["selected"], 4)
+        self.assertEqual(lite["verification"]["targeted"]["peak_deferred"], 1)
+        self.assertIn("3,300 total tokens", render(report))
+
 
 PLAYWRIGHT_REPORT = {"suites": [], "stats": {"expected": 2, "unexpected": 0, "skipped": 0,
     "flaky": 0, "duration": 1200}, "errors": []}

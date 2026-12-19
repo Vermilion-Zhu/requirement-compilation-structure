@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 from infrastructure.react_agent.batch_control import BatchControl
 from infrastructure.react_agent.runner import run
-from infrastructure.react_agent.test_plan import FailureReview
+from infrastructure.react_agent.planned.test_plan import FailureReview
 
 
 VERIFY = {"tool": "verify"}

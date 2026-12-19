@@ -7,6 +7,7 @@ import traceback
 from time import monotonic
 from uuid import uuid4
 from contextvars import ContextVar
+from contextlib import contextmanager
 
 import httpx
 
@@ -20,6 +21,17 @@ from infrastructure.utils.presentation.artifacts import proposal_kind, render_ar
 
 
 _call = ContextVar("compiler_model_call", default=None)
+_display = ContextVar("compiler_model_display", default=None)
+
+
+@contextmanager
+def model_display(activity: str, *, detailed: bool = False):
+    """Set the presentation for this model operation and its retries."""
+    token = _display.set((activity, detailed))
+    try:
+        yield
+    finally:
+        _display.reset(token)
 
 
 def _exception_chain(error: BaseException) -> list[dict[str, str]]:
@@ -108,7 +120,9 @@ def http_client() -> httpx.Client:
 def _input_summary(arguments: dict) -> str:
     messages = arguments.get("messages", [])
     lines = [f"Model: {arguments.get('model')} | Messages: {len(messages)}"]
-    for message in messages:
+    if len(messages) > 2:
+        lines.append(f"Earlier messages: {len(messages) - 2} | showing latest 2")
+    for message in messages[-2:]:
         content = message.get("content", "")
         if isinstance(content, str):
             line = str(message["role"])
@@ -163,9 +177,9 @@ def _usage_summary(usage: dict) -> str:
 
 
 def _input_view(arguments):
-    """Show bounded literal prompts and a file access inventory, excluding image data."""
+    """Preview recent messages and file access while retaining full requests in the audit."""
     views = [Text(_input_summary(arguments))]
-    for message in arguments.get("messages", [])[:6]:
+    for message in arguments.get("messages", [])[-2:]:
         prompt = _message_text(message)
         views.append(Panel(Text(preview(prompt, max_lines=10, max_chars=1000)),
             title=Text(str(message.get("role", "message"))), border_style="dim blue"))
@@ -292,18 +306,21 @@ def show_call_totals():
 def invoke(client, arguments: dict):
     """Audit one SDK call and show a static waiting message until it returns."""
     call_id = uuid4().hex
-    activity = current_activity()
+    display = _display.get()
+    activity = display[0] if display else current_activity()
+    compact = display is not None and not display[1]
     session = session_info()
     label = f"{session['stage']} | {activity}" if session else activity
     token = _call.set({"id": call_id, "activity": activity})
-    verbose = bool(session and session.get("model_log", False))
-    if verbose:
+    verbose = bool(session and session.get("model_log", False)) or bool(display and display[1])
+    if compact:
+        print(f"[MODEL] {label} | {arguments.get('model')} | {len(arguments.get('messages', []))} messages | call {call_id[:8]}", flush=True)
+    elif verbose:
         full_detail(f"[MODEL INPUT] {label}", "\n\n".join(_message_text(message) for message in arguments.get("messages", [])))
         show_panel(f"[MODEL INPUT] {label} | call {call_id[:8]}", _input_view(arguments), tone="input")
     else:
-        show_panel(f"[MODEL CALL] {label} | call {call_id[:8]}",
-            _input_brief(arguments) if session is None else _input_summary(arguments), tone="input")
-    waiting = WaitingStatus()
+        show_panel(f"[MODEL CALL] {label} | call {call_id[:8]}", _input_brief(arguments) if session is None else _input_summary(arguments), tone="input")
+    waiting = None if compact else WaitingStatus()
     started = monotonic()
 
     try:
@@ -314,18 +331,27 @@ def invoke(client, arguments: dict):
         # Preserve the SDK envelope and untouched message content before any JSON repair.
         raw = response.model_dump(mode="json")
         _record("response", elapsed_seconds=elapsed, response=raw)
-        waiting.close()
+        if waiting is not None:
+            waiting.close()
         content = "\n".join(choice.message.content or "" for choice in response.choices)
         usage = raw.get("usage") or {}
         _count_call(usage, elapsed)
         full_detail(f"[MODEL OUTPUT] {label}", _usage_summary(usage) + f"\nRound-trip latency: {elapsed:.2f} s" + ("\n" + content if verbose else ""))
-        show_panel(f"[MODEL OUTPUT] {label} | {elapsed:.2f}s",
-            _output_view(content, usage, elapsed) if verbose else _usage_view(usage, elapsed), tone="output")
+        if compact:
+            counts = _usage_counts(usage)
+            metrics = " | ".join(f"{name.lower()} {counts[name]:,}" for name in ("Input", "Cached input", "Output")
+                                 if counts[name] is not None)
+            suffix = f" | {metrics}" if metrics else ""
+            print(f"[MODEL DONE] {label} | call {call_id[:8]} | {elapsed:.2f}s{suffix}", flush=True)
+        else:
+            show_panel(f"[MODEL OUTPUT] {label} | {elapsed:.2f}s",
+                _output_view(content, usage, elapsed) if verbose else _usage_view(usage, elapsed), tone="output")
         return response
     except BaseException as error:
         elapsed = monotonic() - started
         _count_call({}, elapsed, failed=True)
-        waiting.close()
+        if waiting is not None:
+            waiting.close()
         chain = _exception_chain(error)
         cause = ": ".join(f"{item['type']}: {item['message']}" for item in chain[1:]) or None
         _record("error", elapsed_seconds=elapsed,
@@ -338,5 +364,6 @@ def invoke(client, arguments: dict):
         show_panel(f"[MODEL FAILED] {label}", detail, tone="error", max_lines=12, max_chars=1800)
         raise
     finally:
-        waiting.close()
+        if waiting is not None:
+            waiting.close()
         _call.reset(token)

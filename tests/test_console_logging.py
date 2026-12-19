@@ -15,7 +15,9 @@ from infrastructure.shared.models.text import JSON_OUTPUT_RULE, TextModel, reaso
 from infrastructure.shared.models.vision import VisualModel
 from infrastructure.utils.presentation.console import DemoConsole, preview, show_panel, display_width, WaitingStatus
 from infrastructure.utils.presentation.logging import console_log
-from infrastructure.utils.presentation.model_io import _http_request, _http_response, _input_summary, _usage_summary, invoke
+from infrastructure.utils.presentation.model_io import (
+    _http_request, _http_response, _input_summary, _usage_summary, invoke, model_display,
+)
 
 
 class ConsoleLogging(unittest.TestCase):
@@ -116,6 +118,30 @@ class ConsoleLogging(unittest.TestCase):
         self.assertEqual(records[3]["response"]["choices"][0]["message"]["content"], raw_content)
         self.assertEqual(len({record["call_id"] for record in records}), 1)
         self.assertNotIn("test-secret", json.dumps(records))
+
+    def test_compact_lite_call_uses_its_own_label_and_preserves_request(self):
+        sent = []
+
+        def handler(request):
+            sent.append(json.loads(request.content))
+            return httpx.Response(200, json=self.response('{"ok":true}'))
+
+        model = self.model(handler)
+        arguments = {"model": "test", "messages": [{"role": "user", "content": "An entire test prompt"}]}
+        terminal = StringIO()
+        with patch("infrastructure.utils.presentation.model_io.current_activity",
+                   return_value="Visual analysis earlier.png"), redirect_stdout(terminal):
+            with model_display("Implementation step 40"):
+                invoke(model.client, arguments)
+            with model_display("Test batch 1/3 attempt 1", detailed=True):
+                invoke(model.client, arguments)
+        output = terminal.getvalue()
+        self.assertIn("[MODEL] Implementation step 40", output)
+        self.assertIn("[MODEL DONE] Implementation step 40", output)
+        self.assertIn("[MODEL INPUT] Test batch 1/3 attempt 1", output)
+        self.assertNotIn("[MODEL INPUT] Implementation step 40", output)
+        self.assertNotIn("Visual analysis earlier.png", output)
+        self.assertEqual(sent, [arguments, arguments])
 
     def test_http_retry_and_parameter_fallback_record_actual_attempts(self):
         attempts = []
@@ -310,6 +336,20 @@ class ConsoleLogging(unittest.TestCase):
         self.assertEqual(_usage_summary({"input_tokens": 1200, "output_tokens": 0, "total_tokens": 1200}),
             "Reported tokens | input: 1,200 | cached input: unavailable | output: 0 | total: 1,200")
         self.assertNotIn("tokens", _input_summary({"model": "test", "messages": [{"role": "user", "content": "Hello"}]}))
+
+    def test_long_conversation_summary_only_lists_recent_messages(self):
+        messages = [{"role": "system", "content": "Instructions"}]
+        for index in range(32):
+            messages.extend([
+                {"role": "assistant", "content": "{}"},
+                {"role": "user", "content": json.dumps({f"observations_{index}": []})},
+            ])
+        summary = _input_summary({"model": "test", "messages": messages})
+        self.assertIn("Messages: 65", summary)
+        self.assertIn("Earlier messages: 63", summary)
+        self.assertIn("observations_31", summary)
+        self.assertNotIn("observations_30", summary)
+        self.assertEqual(len(summary.splitlines()), 4)
 
     def test_usage_cache_counts_survive_sdk_parsing_and_reach_logs(self):
         for extra, expected in [

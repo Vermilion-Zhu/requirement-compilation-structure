@@ -11,9 +11,9 @@ from unittest.mock import Mock, patch
 from infrastructure.react_agent.obligations import regression_cases, requirement_references
 from infrastructure.react_agent.planning import batch_contract_context, fallback_plan, plan_implementation, validate_plan
 from infrastructure.react_agent.requirements import compile_requirements
-from infrastructure.react_agent.runner import _transition_cache, run
+from infrastructure.react_agent.planned.runner import _transition_cache, run
 from infrastructure.react_agent.tools import Workspace
-from infrastructure.react_agent.verification import BrowserSuite
+from infrastructure.react_agent.planned.verification import BrowserSuite
 
 
 def requirements_yaml(count=3, scenario_limit=False, with_reference=False):
@@ -271,7 +271,7 @@ class BatchRunnerTests(unittest.TestCase):
             return {"passed": passed, "acceptance": {"passed": passed, "cases": observed,
                 "requirements": {title.split()[0]: {"status": status} for title, status in states.items()}}}
 
-        with patch("infrastructure.react_agent.runner.startup_check", side_effect=check):
+        with patch("infrastructure.react_agent.planned.runner.startup_check", side_effect=check):
             report = run(self.input, self.output, model=model, install=False, plan=plan,
                          acceptance=acceptance, max_steps=len(replies))
         return report, model, checks
@@ -363,7 +363,7 @@ class BrowserSubsetTests(unittest.TestCase):
         suite = BrowserSuite(directory, cli)
         raw = {"stats": {"expected": 1}, "suites": [{"specs": [{"title": "R1 / first",
             "file": "acceptance.spec.ts", "ok": True, "tests": [{"results": [{"status": "passed"}]}]}]}]}
-        with patch("infrastructure.react_agent.verification.capture_process") as capture:
+        with patch("infrastructure.react_agent.planned.verification.capture_process") as capture:
             capture.return_value = {"returncode": 0, "stdout": json.dumps(raw), "stderr": "", "output": ""}
             result = suite("http://localhost:3000", root / "results", 5, cases=["R1 / first"], run_all_cases=True)
         command = capture.call_args.args[0]
